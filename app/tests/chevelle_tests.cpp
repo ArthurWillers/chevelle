@@ -221,6 +221,13 @@ private slots:
                       "  export-usb)\n"
                       "    echo '{\"dest_dir\":\"/tmp/usb\",\"copied_files\":1,\"total_bytes\":1048576}'\n"
                       "    ;;\n"
+                      "  config-get)\n"
+                      "    echo '{\"config_path\":\"/tmp/config.toml\",\"fpcalc_available\":false,\"preferences\":{\"burn_device\":\"/dev/sr1\",\"burn_speed\":8,\"burn_eject\":true,\"normalize_audio\":true,\"cd_text\":true,\"verify_after_burn\":false,\"split_mode\":\"sequential\",\"source_path\":\"/tmp/music\",\"dest_path\":null,\"acoustid_api_key\":\"demo-key\",\"download_format\":\"mp3\",\"download_quality\":\"320k\",\"download_dir\":\"/tmp/dl\",\"download_skip_existing\":true,\"download_playlist_subfolder\":true,\"download_cookies_browser\":\"\"}}'\n"
+                      "    ;;\n"
+                      "  config-set)\n"
+                      "    cat >/dev/null\n"
+                      "    echo '{\"saved\":true,\"config_path\":\"/tmp/config.toml\"}'\n"
+                      "    ;;\n"
                       "esac\n"));
         QFile::setPermissions(fakeCore, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 
@@ -299,6 +306,15 @@ private slots:
         QVERIFY(backend.usbFits());
         backend.exportUsb("/tmp/usb");
         QTRY_VERIFY(backend.statusMessage().contains("Exported 1"));
+
+        // Settings loadConfig + saveConfig via CLI JSON (never touches user's real config.toml)
+        backend.loadConfig();
+        QTRY_COMPARE(backend.configBurnDevice(), QString("/dev/sr1"));
+        QCOMPARE(backend.configBurnSpeed(), 8);
+        QVERIFY(backend.hasAcoustIdKey());
+
+        backend.saveConfig({{"burn_device", "/dev/sr2"}, {"burn_speed", 16}});
+        QTRY_COMPARE(backend.configFeedback(), QString("Saved"));
     }
 
     void themeFallsBack() {
@@ -515,13 +531,15 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
-        // Verify keyboard navigation between pages (1, 2, 3, 4), folder dialog (O), and help (?)
+        // Verify keyboard navigation between pages (1, 2, 3, 4, 5)
         QTest::keyClick(window, Qt::Key_2);
         QCOMPARE(window->property("mode").toInt(), 1);
         QTest::keyClick(window, Qt::Key_3);
         QCOMPARE(window->property("mode").toInt(), 2);
         QTest::keyClick(window, Qt::Key_4);
         QCOMPARE(window->property("mode").toInt(), 3);
+        QTest::keyClick(window, Qt::Key_5);
+        QCOMPARE(window->property("mode").toInt(), 4);
         QTest::keyClick(window, Qt::Key_1);
         QCOMPARE(window->property("mode").toInt(), 0);
 

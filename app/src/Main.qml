@@ -19,15 +19,19 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
-    // Unified 4 sections matching the TUI: 0=Collection, 1=Tagging, 2=Discs, 3=Download
+    // Unified 5 sections matching the TUI: 0=Collection, 1=Tagging, 2=Discs, 3=Download, 4=Settings
     property int mode: 0
-    readonly property bool typing: downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus
+    property bool showApiKey: false
+    readonly property bool typing: downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus || cfgSourceField.activeFocus || cfgDownloadField.activeFocus || cfgApiKeyField.activeFocus || cfgCookiesField.activeFocus || cfgDeviceField.activeFocus
     readonly property color sidebarBg: theme.colors.dark_background || theme.background
     readonly property color surfaceBg: theme.colors.lighter_background || theme.background
     readonly property color borderCol: theme.colors.selection || theme.colors.muted || theme.foreground
     readonly property color mutedCol: theme.colors.dark_foreground || theme.colors.muted || theme.foreground
 
-    Component.onCompleted: backend.refreshDrives()
+    Component.onCompleted: {
+        backend.refreshDrives()
+        backend.loadConfig()
+    }
 
     Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: Qt.quit() }
@@ -36,6 +40,7 @@ ApplicationWindow {
     Shortcut { sequence: "2"; enabled: !win.typing; onActivated: win.mode = 1 }
     Shortcut { sequence: "3"; enabled: !win.typing; onActivated: win.mode = 2 }
     Shortcut { sequence: "4"; enabled: !win.typing; onActivated: win.mode = 3 }
+    Shortcut { sequence: "5"; enabled: !win.typing; onActivated: { win.mode = 4; backend.loadConfig() } }
     Shortcut { sequence: "I"; enabled: !win.typing && backend.folderPath !== ""; onActivated: { win.mode = 1; backend.identifyCollection() } }
     Shortcut { sequence: "A"; enabled: !win.typing && win.mode === 1 && backend.canApplyTags; onActivated: backend.applyTags() }
     Shortcut { sequence: "M"; enabled: !win.typing; onActivated: backend.toggleSplitMode() }
@@ -124,7 +129,8 @@ ApplicationWindow {
                                 { idx: 0, key: "1", icon: "▤", label: qsTr("Collection") },
                                 { idx: 1, key: "2", icon: "◈", label: qsTr("Tagging") },
                                 { idx: 2, key: "3", icon: "◎", label: qsTr("Discs") },
-                                { idx: 3, key: "4", icon: "↓", label: qsTr("Download") }
+                                { idx: 3, key: "4", icon: "↓", label: qsTr("Download") },
+                                { idx: 4, key: "5", icon: "⚙", label: qsTr("Settings") }
                             ]
                             delegate: Rectangle {
                                 id: navItem
@@ -254,7 +260,8 @@ ApplicationWindow {
                                 text: win.mode === 0 ? qsTr("Collection")
                                     : win.mode === 1 ? qsTr("Tagging")
                                     : win.mode === 2 ? qsTr("Discs")
-                                    : qsTr("Download")
+                                    : win.mode === 3 ? qsTr("Download")
+                                    : qsTr("Settings")
                                 font.pixelSize: 18
                                 font.bold: true
                             }
@@ -262,7 +269,9 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 text: win.mode === 3
                                       ? (backend.downloadTitle !== "" ? backend.downloadTitle : qsTr("Inspect a playlist first, pick tracks, and monitor live progress"))
-                                      : (backend.folderPath !== "" ? backend.folderPath : qsTr("Press O to open an audio folder"))
+                                      : win.mode === 4
+                                        ? qsTr("All preferences saved to ~/.config/chevelle/config.toml")
+                                        : (backend.folderPath !== "" ? backend.folderPath : qsTr("Press O to open an audio folder"))
                                 font.pixelSize: 12
                                 color: win.mutedCol
                                 elide: Text.ElideMiddle
@@ -322,6 +331,41 @@ ApplicationWindow {
                             Material.roundedScale: theme.radius
                             focusPolicy: Qt.NoFocus
                             onClicked: backend.toggleSplitMode()
+                        }
+
+                        Button {
+                            id: saveSettingsButton
+                            objectName: "saveSettingsButton"
+                            visible: win.mode === 4
+                            text: qsTr("Save Settings")
+                            highlighted: true
+                            enabled: !backend.busy
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onClicked: backend.saveConfig({
+                                source_path: cfgSourceField.text,
+                                download_dir: cfgDownloadField.text,
+                                acoustid_api_key: cfgApiKeyField.text,
+                                download_format: cfgFormatCombo.currentText,
+                                download_quality: cfgQualityCombo.currentText,
+                                download_playlist_subfolder: cfgSubfolderCheck.checked,
+                                download_skip_existing: cfgSkipExistingCheck.checked,
+                                download_cookies_browser: cfgCookiesField.text,
+                                burn_device: cfgDeviceField.text,
+                                burn_speed: parseInt(cfgSpeedCombo.currentText),
+                                burn_eject: cfgEjectCheck.checked,
+                                normalize_audio: cfgNormCheck.checked,
+                                cd_text: cfgCdTextCheck.checked,
+                                verify_after_burn: cfgVerifyCheck.checked,
+                                split_mode: cfgSplitCombo.currentIndex === 1 ? "fill-gaps" : "sequential"
+                            })
+                            contentItem: Label {
+                                text: saveSettingsButton.text
+                                font: saveSettingsButton.font
+                                color: saveSettingsButton.enabled ? theme.accentForeground : win.mutedCol
+                                horizontalAlignment: Text.AlignHCenter
+                                verticalAlignment: Text.AlignVCenter
+                            }
                         }
                     }
                 }
@@ -590,6 +634,15 @@ ApplicationWindow {
                                                 color: win.mutedCol
                                                 wrapMode: Text.Wrap
                                             }
+                                        }
+
+                                        Button {
+                                            objectName: "openSettingsFromTaggingButton"
+                                            visible: !backend.hasAcoustIdKey
+                                            text: qsTr("Open Settings")
+                                            Material.roundedScale: theme.radius
+                                            focusPolicy: Qt.NoFocus
+                                            onClicked: { win.mode = 4; backend.loadConfig() }
                                         }
                                     }
                                 }
@@ -1322,6 +1375,253 @@ ApplicationWindow {
                             }
                         }
                     }
+
+                    // --------------------------------------------------------
+                    // Page 4: Settings (all preferences editable in UI)
+                    // --------------------------------------------------------
+                    Item {
+                        Flickable {
+                            anchors.fill: parent
+                            anchors.margins: 24
+                            clip: true
+                            contentWidth: width
+                            contentHeight: settingsCol.implicitHeight + 24
+
+                            ColumnLayout {
+                                id: settingsCol
+                                width: parent.width
+                                spacing: 18
+
+                                Label {
+                                    objectName: "configFeedbackLabel"
+                                    visible: backend.configFeedback !== ""
+                                    text: backend.configFeedback
+                                    font.bold: true
+                                    color: backend.configFeedback === "Saved" ? (theme.colors.green || theme.accent) : (theme.colors.red || theme.accent)
+                                }
+
+                                // 1. General / Folders
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: genCol.implicitHeight + 28
+                                    radius: Math.max(4, theme.radius)
+                                    color: win.surfaceBg
+                                    border.color: win.borderCol
+                                    border.width: 1
+
+                                    ColumnLayout {
+                                        id: genCol
+                                        anchors.fill: parent
+                                        anchors.margins: 14
+                                        spacing: 10
+
+                                        Label { text: qsTr("General & Folders"); font.bold: true; color: theme.accent }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            TextField {
+                                                id: cfgSourceField
+                                                objectName: "cfgSourceField"
+                                                Layout.fillWidth: true
+                                                text: backend.configSourcePath
+                                                placeholderText: qsTr("Default collection folder")
+                                            }
+                                            Button {
+                                                text: qsTr("Browse")
+                                                Material.roundedScale: theme.radius
+                                                focusPolicy: Qt.NoFocus
+                                                onClicked: backend.pickConfigSourceFolder()
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            TextField {
+                                                id: cfgDownloadField
+                                                objectName: "cfgDownloadField"
+                                                Layout.fillWidth: true
+                                                text: backend.downloadDest
+                                                placeholderText: qsTr("Default download folder")
+                                            }
+                                            Button {
+                                                text: qsTr("Browse")
+                                                Material.roundedScale: theme.radius
+                                                focusPolicy: Qt.NoFocus
+                                                onClicked: backend.pickDownloadFolder()
+                                            }
+                                        }
+                                    }
+                                }
+
+                                // 2. Metadata (AcoustID + fpcalc)
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: metaCol.implicitHeight + 28
+                                    radius: Math.max(4, theme.radius)
+                                    color: win.surfaceBg
+                                    border.color: win.borderCol
+                                    border.width: 1
+
+                                    ColumnLayout {
+                                        id: metaCol
+                                        anchors.fill: parent
+                                        anchors.margins: 14
+                                        spacing: 10
+
+                                        Label { text: qsTr("Metadata & Fingerprinting"); font.bold: true; color: theme.accent }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+                                            TextField {
+                                                id: cfgApiKeyField
+                                                objectName: "cfgApiKeyField"
+                                                Layout.fillWidth: true
+                                                text: backend.configAcoustIdKey
+                                                echoMode: win.showApiKey ? TextInput.Normal : TextInput.Password
+                                                placeholderText: qsTr("AcoustID API key (free at acoustid.org/new-application)")
+                                            }
+                                            Button {
+                                                objectName: "toggleApiKeyButton"
+                                                text: win.showApiKey ? qsTr("Hide") : qsTr("Show")
+                                                Material.roundedScale: theme.radius
+                                                focusPolicy: Qt.NoFocus
+                                                onClicked: win.showApiKey = !win.showApiKey
+                                            }
+                                        }
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            font.pixelSize: 11
+                                            color: backend.hasFpcalc ? (theme.colors.green || win.mutedCol) : (theme.colors.yellow || win.mutedCol)
+                                            text: backend.hasFpcalc
+                                                  ? qsTr("fpcalc [OK] — audio fingerprinting ready")
+                                                  : qsTr("fpcalc [--] — install with: sudo pacman -S chromaprint")
+                                            wrapMode: Text.Wrap
+                                        }
+                                    }
+                                }
+
+                                // 3. Download (yt-dlp)
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: dlCfgCol.implicitHeight + 28
+                                    radius: Math.max(4, theme.radius)
+                                    color: win.surfaceBg
+                                    border.color: win.borderCol
+                                    border.width: 1
+
+                                    ColumnLayout {
+                                        id: dlCfgCol
+                                        anchors.fill: parent
+                                        anchors.margins: 14
+                                        spacing: 10
+
+                                        Label { text: qsTr("Download (yt-dlp)"); font.bold: true; color: theme.accent }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 12
+
+                                            Label { text: qsTr("Default format:"); color: win.mutedCol }
+                                            ComboBox {
+                                                id: cfgFormatCombo
+                                                model: ["mp3", "flac", "opus", "m4a", "wav"]
+                                                currentIndex: Math.max(0, model.indexOf(backend.downloadFormat))
+                                            }
+
+                                            Label { text: qsTr("Quality:"); color: win.mutedCol }
+                                            ComboBox {
+                                                id: cfgQualityCombo
+                                                model: ["best", "320k", "256k", "192k", "128k"]
+                                                currentIndex: Math.max(0, model.indexOf(backend.configDownloadQuality))
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 16
+                                            CheckBox {
+                                                id: cfgSubfolderCheck
+                                                text: qsTr("Playlist subfolder")
+                                                checked: backend.createPlaylistSubfolder
+                                            }
+                                            CheckBox {
+                                                id: cfgSkipExistingCheck
+                                                text: qsTr("Skip already downloaded")
+                                                checked: backend.configSkipExisting
+                                            }
+                                        }
+
+                                        TextField {
+                                            id: cfgCookiesField
+                                            Layout.fillWidth: true
+                                            text: backend.configCookiesBrowser
+                                            placeholderText: qsTr("Browser cookies (optional, e.g. firefox, chromium — empty to disable)")
+                                        }
+                                    }
+                                }
+
+                                // 4. Burning / CD
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: burnCfgCol.implicitHeight + 28
+                                    radius: Math.max(4, theme.radius)
+                                    color: win.surfaceBg
+                                    border.color: win.borderCol
+                                    border.width: 1
+
+                                    ColumnLayout {
+                                        id: burnCfgCol
+                                        anchors.fill: parent
+                                        anchors.margins: 14
+                                        spacing: 10
+
+                                        Label { text: qsTr("Burning & Discs"); font.bold: true; color: theme.accent }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 12
+
+                                            TextField {
+                                                id: cfgDeviceField
+                                                Layout.fillWidth: true
+                                                text: backend.configBurnDevice
+                                                placeholderText: qsTr("Optical drive device (e.g. /dev/sr0)")
+                                            }
+
+                                            Label { text: qsTr("Speed:"); color: win.mutedCol }
+                                            ComboBox {
+                                                id: cfgSpeedCombo
+                                                model: ["1", "2", "4", "8", "12", "16", "24", "32", "48"]
+                                                currentIndex: Math.max(0, model.indexOf(String(backend.configBurnSpeed)))
+                                            }
+
+                                            Label { text: qsTr("Split mode:"); color: win.mutedCol }
+                                            ComboBox {
+                                                id: cfgSplitCombo
+                                                model: [qsTr("Sequential"), qsTr("Fill Gaps")]
+                                                currentIndex: backend.splitMode === "fill-gaps" ? 1 : 0
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 16
+                                            CheckBox { id: cfgEjectCheck; text: qsTr("Eject after burn"); checked: backend.configBurnEject }
+                                            CheckBox { id: cfgNormCheck; text: qsTr("Normalize audio"); checked: backend.configNormalizeAudio }
+                                            CheckBox { id: cfgCdTextCheck; text: qsTr("Write CD-Text"); checked: backend.configCdText }
+                                            CheckBox { id: cfgVerifyCheck; text: qsTr("Verify after burn"); checked: backend.configVerifyAfterBurn }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
 
                 Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.borderCol; opacity: 0.6 }
@@ -1378,7 +1678,7 @@ ApplicationWindow {
 
             Repeater {
                 model: [
-                    { keys: "1 / 2 / 3 / 4", action: qsTr("Switch between Collection, Tagging, Discs, and Download") },
+                    { keys: "1 / 2 / 3 / 4 / 5", action: qsTr("Switch between Collection, Tagging, Discs, Download, and Settings") },
                     { keys: "O", action: qsTr("Open audio folder") },
                     { keys: "I", action: qsTr("Identify collection") },
                     { keys: "A", action: qsTr("Apply reviewed tags") },

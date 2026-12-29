@@ -922,3 +922,144 @@ void Backend::exportUsb(const QString &destDir) {
                                           .arg(obj.value(QStringLiteral("dest_dir")).toString());
                 });
 }
+
+void Backend::loadConfig() {
+    runCoreJson({QStringLiteral("config-get"), QStringLiteral("--json")},
+                [this](const QJsonDocument &doc, const QString &err) {
+                    if (!err.isEmpty()) {
+                        m_configFeedback = err;
+                        return;
+                    }
+                    const QJsonObject prefs = doc.object().value(QStringLiteral("preferences")).toObject();
+                    m_configSourcePath = prefs.value(QStringLiteral("source_path")).toString();
+                    const QString dlDir = prefs.value(QStringLiteral("download_dir")).toString();
+                    if (!dlDir.isEmpty())
+                        m_downloadDest = dlDir;
+                    m_configAcoustIdKey = prefs.value(QStringLiteral("acoustid_api_key")).toString();
+                    const QString fmt = prefs.value(QStringLiteral("download_format")).toString();
+                    if (!fmt.isEmpty())
+                        m_downloadFormat = fmt;
+                    const QString qual = prefs.value(QStringLiteral("download_quality")).toString();
+                    if (!qual.isEmpty())
+                        m_configDownloadQuality = qual;
+                    if (prefs.contains(QStringLiteral("download_playlist_subfolder")))
+                        m_createPlaylistSubfolder = prefs.value(QStringLiteral("download_playlist_subfolder")).toBool(true);
+                    if (prefs.contains(QStringLiteral("download_skip_existing")))
+                        m_configSkipExisting = prefs.value(QStringLiteral("download_skip_existing")).toBool(true);
+                    m_configCookiesBrowser = prefs.value(QStringLiteral("download_cookies_browser")).toString();
+                    const QString dev = prefs.value(QStringLiteral("burn_device")).toString();
+                    if (!dev.isEmpty())
+                        m_configBurnDevice = dev;
+                    const int spd = prefs.value(QStringLiteral("burn_speed")).toInt(4);
+                    if (spd > 0)
+                        m_configBurnSpeed = spd;
+                    if (prefs.contains(QStringLiteral("burn_eject")))
+                        m_configBurnEject = prefs.value(QStringLiteral("burn_eject")).toBool(true);
+                    if (prefs.contains(QStringLiteral("normalize_audio")))
+                        m_configNormalizeAudio = prefs.value(QStringLiteral("normalize_audio")).toBool(false);
+                    if (prefs.contains(QStringLiteral("cd_text")))
+                        m_configCdText = prefs.value(QStringLiteral("cd_text")).toBool(true);
+                    if (prefs.contains(QStringLiteral("verify_after_burn")))
+                        m_configVerifyAfterBurn = prefs.value(QStringLiteral("verify_after_burn")).toBool(false);
+                    const QString mode = prefs.value(QStringLiteral("split_mode")).toString();
+                    if (mode == QLatin1String("fill_gaps"))
+                        m_splitMode = QStringLiteral("fill-gaps");
+                    else if (mode == QLatin1String("sequential"))
+                        m_splitMode = QStringLiteral("sequential");
+                });
+}
+
+void Backend::saveConfig(const QVariantMap &values) {
+    m_configSourcePath = values.value(QStringLiteral("source_path"), m_configSourcePath).toString().trimmed();
+    m_downloadDest = values.value(QStringLiteral("download_dir"), m_downloadDest).toString().trimmed();
+    m_configAcoustIdKey = values.value(QStringLiteral("acoustid_api_key"), m_configAcoustIdKey).toString().trimmed();
+    m_downloadFormat = values.value(QStringLiteral("download_format"), m_downloadFormat).toString();
+    m_configDownloadQuality = values.value(QStringLiteral("download_quality"), m_configDownloadQuality).toString();
+    m_createPlaylistSubfolder = values.value(QStringLiteral("download_playlist_subfolder"), m_createPlaylistSubfolder).toBool();
+    m_configSkipExisting = values.value(QStringLiteral("download_skip_existing"), m_configSkipExisting).toBool();
+    m_configCookiesBrowser = values.value(QStringLiteral("download_cookies_browser"), m_configCookiesBrowser).toString().trimmed();
+    m_configBurnDevice = values.value(QStringLiteral("burn_device"), m_configBurnDevice).toString().trimmed();
+    if (m_configBurnDevice.isEmpty())
+        m_configBurnDevice = QStringLiteral("/dev/sr0");
+    m_configBurnSpeed = qMax(1, values.value(QStringLiteral("burn_speed"), m_configBurnSpeed).toInt());
+    m_configBurnEject = values.value(QStringLiteral("burn_eject"), m_configBurnEject).toBool();
+    m_configNormalizeAudio = values.value(QStringLiteral("normalize_audio"), m_configNormalizeAudio).toBool();
+    m_configCdText = values.value(QStringLiteral("cd_text"), m_configCdText).toBool();
+    m_configVerifyAfterBurn = values.value(QStringLiteral("verify_after_burn"), m_configVerifyAfterBurn).toBool();
+    const QString splitUi = values.value(QStringLiteral("split_mode"), m_splitMode).toString();
+    m_splitMode = (splitUi == QLatin1String("fill-gaps") || splitUi == QLatin1String("fill_gaps"))
+                      ? QStringLiteral("fill-gaps")
+                      : QStringLiteral("sequential");
+
+    QJsonObject payload;
+    payload[QStringLiteral("burn_device")] = m_configBurnDevice;
+    payload[QStringLiteral("burn_speed")] = m_configBurnSpeed;
+    payload[QStringLiteral("burn_eject")] = m_configBurnEject;
+    payload[QStringLiteral("normalize_audio")] = m_configNormalizeAudio;
+    payload[QStringLiteral("cd_text")] = m_configCdText;
+    payload[QStringLiteral("verify_after_burn")] = m_configVerifyAfterBurn;
+    payload[QStringLiteral("split_mode")] =
+        (m_splitMode == QLatin1String("fill-gaps")) ? QStringLiteral("fill_gaps") : QStringLiteral("sequential");
+    payload[QStringLiteral("source_path")] = m_configSourcePath.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_configSourcePath);
+    payload[QStringLiteral("dest_path")] = QJsonValue(QJsonValue::Null);
+    payload[QStringLiteral("acoustid_api_key")] = m_configAcoustIdKey.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_configAcoustIdKey);
+    payload[QStringLiteral("download_format")] = m_downloadFormat;
+    payload[QStringLiteral("download_quality")] = m_configDownloadQuality;
+    payload[QStringLiteral("download_dir")] = m_downloadDest.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_downloadDest);
+    payload[QStringLiteral("download_skip_existing")] = m_configSkipExisting;
+    payload[QStringLiteral("download_playlist_subfolder")] = m_createPlaylistSubfolder;
+    payload[QStringLiteral("download_cookies_browser")] = m_configCookiesBrowser.isEmpty() ? QJsonValue(QJsonValue::Null) : QJsonValue(m_configCookiesBrowser);
+
+    m_configFeedback.clear();
+    auto *proc = new QProcess(this);
+    trackProcess(proc);
+    ++m_runningJobs;
+    emit stateChanged();
+
+    connect(proc, &QProcess::finished, this, [this, proc](int exitCode, QProcess::ExitStatus status) {
+        --m_runningJobs;
+        const QByteArray err = proc->readAllStandardError();
+        proc->deleteLater();
+        if (status != QProcess::NormalExit || exitCode != 0) {
+            const QString msg = QString::fromUtf8(err).trimmed();
+            m_configFeedback = msg.isEmpty() ? QStringLiteral("Failed to save settings.") : msg;
+            m_statusMessage = m_configFeedback;
+        } else {
+            m_configFeedback = QStringLiteral("Saved");
+            m_statusMessage = QStringLiteral("Settings saved to config.toml.");
+        }
+        emit stateChanged();
+    });
+
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        if (proc->state() == QProcess::NotRunning && m_runningJobs > 0) {
+            --m_runningJobs;
+            m_configFeedback = proc->errorString();
+            m_statusMessage = m_configFeedback;
+            proc->deleteLater();
+            emit stateChanged();
+        }
+    });
+
+    proc->start(m_coreBinary, {QStringLiteral("config-set"), QStringLiteral("--stdin"), QStringLiteral("--json")});
+    proc->write(QJsonDocument(payload).toJson(QJsonDocument::Compact));
+    proc->closeWriteChannel();
+}
+
+void Backend::pickConfigSourceFolder() {
+    if (!m_folderPicker)
+        return;
+    const QString start = m_configSourcePath.isEmpty() ? QDir::homePath() : m_configSourcePath;
+    m_folderPicker->pickDirectory(QStringLiteral("Choose Default Collection Folder"), start,
+                                  [this](const QString &path, const QString &err) {
+                                      if (!err.isEmpty()) {
+                                          m_configFeedback = err;
+                                          emit stateChanged();
+                                          return;
+                                      }
+                                      if (!path.isEmpty()) {
+                                          m_configSourcePath = path;
+                                          emit stateChanged();
+                                      }
+                                  });
+}

@@ -71,6 +71,21 @@ class Backend : public QObject {
     Q_PROPERTY(bool usbFits READ usbFits NOTIFY stateChanged)
     Q_PROPERTY(QString usbDest READ usbDest NOTIFY stateChanged)
 
+    // Unified Settings (Section 5) backed by `chevelle config-get` / `config-set --stdin`
+    Q_PROPERTY(QString configSourcePath READ configSourcePath NOTIFY stateChanged)
+    Q_PROPERTY(QString configAcoustIdKey READ configAcoustIdKey NOTIFY stateChanged)
+    Q_PROPERTY(bool hasAcoustIdKey READ hasAcoustIdKey NOTIFY stateChanged)
+    Q_PROPERTY(QString configDownloadQuality READ configDownloadQuality NOTIFY stateChanged)
+    Q_PROPERTY(bool configSkipExisting READ configSkipExisting NOTIFY stateChanged)
+    Q_PROPERTY(QString configCookiesBrowser READ configCookiesBrowser NOTIFY stateChanged)
+    Q_PROPERTY(QString configBurnDevice READ configBurnDevice NOTIFY stateChanged)
+    Q_PROPERTY(int configBurnSpeed READ configBurnSpeed NOTIFY stateChanged)
+    Q_PROPERTY(bool configBurnEject READ configBurnEject NOTIFY stateChanged)
+    Q_PROPERTY(bool configNormalizeAudio READ configNormalizeAudio NOTIFY stateChanged)
+    Q_PROPERTY(bool configCdText READ configCdText NOTIFY stateChanged)
+    Q_PROPERTY(bool configVerifyAfterBurn READ configVerifyAfterBurn NOTIFY stateChanged)
+    Q_PROPERTY(QString configFeedback READ configFeedback NOTIFY stateChanged)
+
 public:
     explicit Backend(QObject *parent = nullptr);
     ~Backend() override;
@@ -129,6 +144,20 @@ public:
     bool usbFits() const { return m_usbFits; }
     QString usbDest() const { return m_usbDest; }
 
+    QString configSourcePath() const { return m_configSourcePath; }
+    QString configAcoustIdKey() const { return m_configAcoustIdKey; }
+    bool hasAcoustIdKey() const { return !m_configAcoustIdKey.trimmed().isEmpty(); }
+    QString configDownloadQuality() const { return m_configDownloadQuality; }
+    bool configSkipExisting() const { return m_configSkipExisting; }
+    QString configCookiesBrowser() const { return m_configCookiesBrowser; }
+    QString configBurnDevice() const { return m_configBurnDevice; }
+    int configBurnSpeed() const { return m_configBurnSpeed; }
+    bool configBurnEject() const { return m_configBurnEject; }
+    bool configNormalizeAudio() const { return m_configNormalizeAudio; }
+    bool configCdText() const { return m_configCdText; }
+    bool configVerifyAfterBurn() const { return m_configVerifyAfterBurn; }
+    QString configFeedback() const { return m_configFeedback; }
+
     void setCoreBinary(const QString &binaryPath) { m_coreBinary = binaryPath; }
     QString coreBinary() const { return m_coreBinary; }
     void setFolderPicker(FolderPicker *picker) { m_folderPicker = picker; }
@@ -158,6 +187,9 @@ public:
     Q_INVOKABLE void cycleUsbCapacity();
     Q_INVOKABLE void toggleUsbLayout();
     Q_INVOKABLE void exportUsb(const QString &destDir);
+    Q_INVOKABLE void loadConfig();
+    Q_INVOKABLE void saveConfig(const QVariantMap &values);
+    Q_INVOKABLE void pickConfigSourceFolder();
     Q_INVOKABLE void shutdownProcesses();
 
 signals:
@@ -229,4 +261,17 @@ private:
     double m_usbTotalMb = 0.0;
     bool m_usbFits = true;
     QString m_usbDest;
+
+    QString m_configSourcePath;
+    QString m_configAcoustIdKey;
+    QString m_configDownloadQuality = QStringLiteral("320k");
+    bool m_configSkipExisting = true;
+    QString m_configCookiesBrowser;
+    QString m_configBurnDevice = QStringLiteral("/dev/sr0");
+    int m_configBurnSpeed = 4;
+    bool m_configBurnEject = true;
+    bool m_configNormalizeAudio = false;
+    bool m_configCdText = true;
+    bool m_configVerifyAfterBurn = false;
+    QString m_configFeedback;
 };
