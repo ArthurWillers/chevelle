@@ -13,7 +13,8 @@ use crate::core::metadata::canonical::{
     ReleaseCandidate, select_canonical_release, unify_album,
 };
 use crate::core::metadata::provider::{
-    OnlineMetadataClient, cover_art_archive_url, find_fpcalc, fpcalc_missing_warning, run_fpcalc,
+    OnlineMetadataClient, cover_art_archive_url, find_fpcalc, fpcalc_missing_warning,
+    parse_filename_query, run_fpcalc,
 };
 use crate::core::metadata::tagger::{TagSnapshot, TagState, read_tag_snapshot};
 use crate::core::splitter::{Splitter, find_audio_files};
@@ -202,22 +203,30 @@ pub async fn identify_target(
 
         if fallback_this {
             used_text_fallback = true;
+            let (inferred_artist, inferred_title) = input
+                .path
+                .file_stem()
+                .map(|s| parse_filename_query(&s.to_string_lossy()))
+                .unwrap_or((None, String::new()));
+
             let title = input
                 .current_tags
                 .title
                 .clone()
-                .or_else(|| {
-                    input
-                        .path
-                        .file_stem()
-                        .map(|s| s.to_string_lossy().into_owned())
-                })
-                .unwrap_or_default();
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(inferred_title);
+            let artist = input
+                .current_tags
+                .artist
+                .clone()
+                .filter(|s| !s.trim().is_empty())
+                .or(inferred_artist);
+
             if !title.is_empty() {
                 match client
                     .search_recording_by_text(
                         &title,
-                        input.current_tags.artist.as_deref(),
+                        artist.as_deref(),
                         input.current_tags.album.as_deref(),
                     )
                     .await

@@ -311,6 +311,72 @@ impl OnlineMetadataClient {
     }
 }
 
+/// Clean a yt-dlp / raw filename stem into `(Option<artist>, clean_title)` for MusicBrainz text fallback.
+/// Handles `--restrict-filenames` patterns such as `01_Bon_Jovi_-_Livin_On_A_Prayer_Official_Music_Video`.
+pub fn parse_filename_query(stem: &str) -> (Option<String>, String) {
+    // Strip leading track numbers like "01_", "01 - ", "01."
+    let mut s = stem.trim().to_string();
+    let trimmed_num = s.trim_start_matches(|c: char| c.is_ascii_digit());
+    if trimmed_num.len() < s.len() {
+        let rest = trimmed_num.trim_start_matches(['_', '-', '.', ' ']);
+        if !rest.is_empty() {
+            s = rest.to_string();
+        }
+    }
+
+    // Split on " - " or "_-_" to separate Artist and Title when present
+    let (artist_raw, title_raw) = if let Some((a, t)) = s.split_once("_-_") {
+        (Some(a.to_string()), t.to_string())
+    } else if let Some((a, t)) = s.split_once(" - ") {
+        (Some(a.to_string()), t.to_string())
+    } else {
+        (None, s)
+    };
+
+    let clean_part = |raw: &str| -> String {
+        let replaced = raw.replace('_', " ");
+        // Strip common YouTube/video suffixes (case-insensitive)
+        let noise = [
+            "official music video",
+            "official video",
+            "official audio",
+            "music video",
+            "lyric video",
+            "lyrics",
+            "remastered",
+            "4k",
+            "hd",
+            "hq",
+        ];
+        let mut out = replaced;
+        for token in noise {
+            let lower = out.to_lowercase();
+            if let Some(pos) = lower.find(token) {
+                let mut rebuilt = String::new();
+                rebuilt.push_str(&out[..pos]);
+                rebuilt.push_str(&out[pos + token.len()..]);
+                out = rebuilt;
+            }
+        }
+        // Remove empty brackets/parens and trailing years left from "remastered 2020"
+        let cleaned = out
+            .replace(['(', ')', '[', ']'], " ")
+            .split_whitespace()
+            .filter(|w| {
+                !(w.len() == 4
+                    && w.chars().all(|c| c.is_ascii_digit())
+                    && (*w >= "1950" && *w <= "2099"))
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        cleaned.trim().to_string()
+    };
+
+    let artist = artist_raw.map(|a| clean_part(&a)).filter(|a| !a.is_empty());
+    let title = clean_part(&title_raw);
+    (artist, title)
+}
+
 /// Official Cover Art Archive URL for a release.
 pub fn cover_art_archive_url(release_mbid: &str) -> String {
     format!("https://coverartarchive.org/release/{release_mbid}/front-500")

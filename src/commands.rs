@@ -36,6 +36,7 @@ struct DiscTrackEntry {
     path: PathBuf,
     title: String,
     display_title: String,
+    artist: Option<String>,
     duration_seconds: f64,
     duration_formatted: String,
 }
@@ -232,6 +233,7 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                                 path: t.path.clone(),
                                 title: t.title.clone(),
                                 display_title: t.display_title().to_string(),
+                                artist: t.tags.artist.clone(),
                                 duration_seconds: t.duration,
                                 duration_formatted: format_mm_ss(t.duration),
                             })

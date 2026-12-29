@@ -9,7 +9,8 @@ use chevelle::core::metadata::canonical::{
     ReleaseTrack, select_canonical_release, unify_album,
 };
 use chevelle::core::metadata::provider::{
-    MetadataCache, parse_acoustid_recordings, parse_mb_release_json, parse_mb_search_recordings,
+    MetadataCache, parse_acoustid_recordings, parse_filename_query, parse_mb_release_json,
+    parse_mb_search_recordings,
 };
 use chevelle::core::metadata::tagger::{
     TagSnapshot, TagState, apply_album_plan_with_backup, read_embedded_cover, read_tag_snapshot,
@@ -378,4 +379,37 @@ fn test_cli_json_contract_scan_plan_discs_and_drives() {
         .output()
         .unwrap();
     assert!(!no_confirm.status.success());
+}
+
+#[test]
+fn test_parse_filename_query_cleans_ytdlp_restrict_filenames() {
+    assert_eq!(
+        parse_filename_query("01_Bon_Jovi_-_Livin_On_A_Prayer"),
+        (
+            Some("Bon Jovi".to_string()),
+            "Livin On A Prayer".to_string()
+        )
+    );
+    assert_eq!(
+        parse_filename_query("03_Bon_Jovi_-_Never_Say_Goodbye_Official_Music_Video"),
+        (
+            Some("Bon Jovi".to_string()),
+            "Never Say Goodbye".to_string()
+        )
+    );
+    assert_eq!(
+        parse_filename_query("12_a-ha_-_Take_On_Me_Official_Video_4K"),
+        (Some("a-ha".to_string()), "Take On Me".to_string())
+    );
+    assert_eq!(
+        parse_filename_query("09_Alphaville_-_Sounds_Like_A_Melody_remastered_2020"),
+        (
+            Some("Alphaville".to_string()),
+            "Sounds Like A Melody".to_string()
+        )
+    );
+    assert_eq!(
+        parse_filename_query("13_Losing_My_Religion"),
+        (None, "Losing My Religion".to_string())
+    );
 }
