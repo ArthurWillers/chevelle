@@ -362,6 +362,7 @@ fn draw_action_bar(frame: &mut Frame, app: &mut App, area: Rect) {
         ("[C] Convert", ActionButton::Convert, ready, OK_COLOR),
         ("[B] Burn", ActionButton::Burn, ready, WARN_COLOR),
         ("[E] Erase RW", ActionButton::Erase, true, ERR_COLOR),
+        ("[W] Download", ActionButton::Download, true, ACCENT),
         ("[F] Settings", ActionButton::Settings, true, ACCENT),
         ("[R] Refresh", ActionButton::Refresh, true, FG_PRIMARY),
         ("[Q] Quit", ActionButton::Quit, true, FG_MUTED),
@@ -865,6 +866,176 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                     .alignment(Alignment::Center)
                     .style(Style::default().fg(FG_PRIMARY)),
                 inner[2],
+            );
+        }
+
+        Modal::Download {
+            url,
+            editing_url,
+            dest_dir,
+            format,
+            quality,
+            skip_existing,
+            probing,
+            probe,
+            selected_items,
+            item_cursor,
+            downloading,
+            progress,
+            status_text,
+            logs,
+            finished,
+            failed,
+            scroll,
+        } => {
+            let popup = centered_rect(80, 78, area);
+            frame.render_widget(Clear, popup);
+
+            let border_color = if *failed {
+                ERR_COLOR
+            } else if *finished {
+                OK_COLOR
+            } else {
+                ACCENT
+            };
+
+            frame.render_widget(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(border_color))
+                    .title(" Download Audio / Playlist (yt-dlp) ")
+                    .style(Style::default().bg(BG_PANEL)),
+                popup,
+            );
+
+            let inner = Layout::default()
+                .direction(Direction::Vertical)
+                .margin(1)
+                .constraints([
+                    Constraint::Length(4), // URL & options
+                    Constraint::Min(6),    // Playlist items or logs
+                    Constraint::Length(3), // Progress gauge
+                    Constraint::Length(2), // Hints
+                ])
+                .split(popup);
+
+            let header_lines = vec![
+                Line::from(vec![
+                    Span::styled("URL: ", Style::default().fg(FG_MUTED)),
+                    Span::styled(
+                        format!("{url}{}", if *editing_url { "_ [TYPING]" } else { "" }),
+                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    ),
+                ]),
+                Line::from(Span::styled(
+                    format!(
+                        "Dest: {} | Format [F]: {} | Quality [Q]: {} | Skip existing [S]: [{}]",
+                        dest_dir.display(),
+                        format.as_str(),
+                        if format.is_lossy() {
+                            quality.as_str()
+                        } else {
+                            "lossless"
+                        },
+                        on_off(*skip_existing)
+                    ),
+                    Style::default().fg(FG_PRIMARY),
+                )),
+            ];
+            frame.render_widget(Paragraph::new(header_lines), inner[0]);
+
+            if *downloading || *finished {
+                let log_lines: Vec<Line> = logs
+                    .iter()
+                    .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(FG_PRIMARY))))
+                    .collect();
+                frame.render_widget(
+                    Paragraph::new(log_lines).scroll((*scroll as u16, 0)).block(
+                        Block::default()
+                            .borders(Borders::ALL)
+                            .title(" Download Log "),
+                    ),
+                    inner[1],
+                );
+            } else if let Some(p) = probe {
+                let items: Vec<ListItem> = p
+                    .items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, it)| {
+                        let checked = if selected_items.contains(&it.index) {
+                            "[x]"
+                        } else {
+                            "[ ]"
+                        };
+                        let dur = it
+                            .duration_seconds
+                            .map(format_mm_ss)
+                            .unwrap_or_else(|| "--:--".to_string());
+                        let is_cur = idx == *item_cursor;
+                        let style = if is_cur {
+                            Style::default()
+                                .fg(BG_DARK)
+                                .bg(ACCENT)
+                                .add_modifier(Modifier::BOLD)
+                        } else {
+                            Style::default().fg(FG_PRIMARY)
+                        };
+                        ListItem::new(Line::from(Span::styled(
+                            format!(
+                                " {checked} {:2}. {} ({dur})",
+                                it.index,
+                                truncate(&it.title, 54)
+                            ),
+                            style,
+                        )))
+                    })
+                    .collect();
+                frame.render_widget(
+                    List::new(items).block(Block::default().borders(Borders::ALL).title(format!(
+                        " {} — {}/{} selected ",
+                        truncate(&p.title, 40),
+                        selected_items.len(),
+                        p.item_count
+                    ))),
+                    inner[1],
+                );
+            } else {
+                let msg = if *probing {
+                    "Inspecting URL with yt-dlp..."
+                } else {
+                    "Enter a URL above and press [Enter] to inspect tracks before downloading."
+                };
+                frame.render_widget(
+                    Paragraph::new(msg)
+                        .style(Style::default().fg(FG_MUTED))
+                        .block(Block::default().borders(Borders::ALL).title(" Tracks ")),
+                    inner[1],
+                );
+            }
+
+            let ratio = (*progress / 100.0).clamp(0.0, 1.0);
+            let gauge = Gauge::default()
+                .block(Block::default().borders(Borders::ALL).title(" Progress "))
+                .gauge_style(Style::default().fg(border_color).bg(BG_DARK))
+                .ratio(ratio)
+                .label(format!("{progress:.0}%"));
+            frame.render_widget(gauge, inner[2]);
+
+            let hint = if *downloading {
+                "[C / Esc] Cancel"
+            } else if *finished {
+                "[L] Load Downloaded Folder into Collection  |  [Enter / Esc] Close"
+            } else if *editing_url {
+                "[Enter] Probe URL  |  [Esc] Cancel"
+            } else {
+                "[Space] Toggle  [A] All/None  [F] Format  [Q] Quality  [D] Download  [U] Edit URL  [Esc] Close"
+            };
+            frame.render_widget(
+                Paragraph::new(format!("{status_text}  |  {hint}"))
+                    .alignment(Alignment::Center)
+                    .style(Style::default().fg(FG_PRIMARY)),
+                inner[3],
             );
         }
     }

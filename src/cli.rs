@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use clap::{Parser, Subcommand, ValueEnum};
 
+use crate::core::downloader::{AudioFormat, AudioQuality};
 use crate::core::splitter::SplitMode;
 
 /// Chevelle — The Muscle Car of CD Burning.
@@ -49,6 +50,52 @@ impl From<CliSplitMode> for SplitMode {
         match value {
             CliSplitMode::Sequential => SplitMode::Sequential,
             CliSplitMode::FillGaps => SplitMode::FillGaps,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliAudioFormat {
+    Flac,
+    Mp3,
+    Opus,
+    M4a,
+    Wav,
+}
+
+impl From<CliAudioFormat> for AudioFormat {
+    fn from(value: CliAudioFormat) -> Self {
+        match value {
+            CliAudioFormat::Flac => AudioFormat::Flac,
+            CliAudioFormat::Mp3 => AudioFormat::Mp3,
+            CliAudioFormat::Opus => AudioFormat::Opus,
+            CliAudioFormat::M4a => AudioFormat::M4a,
+            CliAudioFormat::Wav => AudioFormat::Wav,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliAudioQuality {
+    Best,
+    #[value(name = "320k")]
+    K320,
+    #[value(name = "256k")]
+    K256,
+    #[value(name = "192k")]
+    K192,
+    #[value(name = "128k")]
+    K128,
+}
+
+impl From<CliAudioQuality> for AudioQuality {
+    fn from(value: CliAudioQuality) -> Self {
+        match value {
+            CliAudioQuality::Best => AudioQuality::Best,
+            CliAudioQuality::K320 => AudioQuality::K320,
+            CliAudioQuality::K256 => AudioQuality::K256,
+            CliAudioQuality::K192 => AudioQuality::K192,
+            CliAudioQuality::K128 => AudioQuality::K128,
         }
     }
 }
@@ -168,6 +215,43 @@ pub enum Command {
         /// Do not eject after burning.
         #[arg(long = "no-eject")]
         no_eject: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Probe a URL or playlist via yt-dlp without downloading media.
+    DownloadProbe {
+        /// Audio or playlist URL (http/https).
+        url: String,
+        /// Optional browser name for --cookies-from-browser (overrides saved preference).
+        #[arg(long = "cookies-from-browser")]
+        cookies_from_browser: Option<String>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Download audio tracks or selected playlist items via yt-dlp.
+    Download {
+        /// Audio or playlist URL (http/https).
+        url: String,
+        /// Destination folder (defaults to saved download_dir / source_path / ~/Music).
+        #[arg(long)]
+        dest: Option<PathBuf>,
+        /// Output audio format (flac, mp3, opus, m4a, wav).
+        #[arg(long, value_enum)]
+        format: Option<CliAudioFormat>,
+        /// Bitrate/quality for lossy formats (best, 320k, 256k, 192k, 128k).
+        #[arg(long, value_enum)]
+        quality: Option<CliAudioQuality>,
+        /// Comma-separated 1-based playlist indices to download (e.g. 1,3,5).
+        #[arg(long)]
+        items: Option<String>,
+        /// Skip items already present in the download archive.
+        #[arg(long = "skip-existing")]
+        skip_existing: bool,
+        /// Optional browser name for --cookies-from-browser.
+        #[arg(long = "cookies-from-browser")]
+        cookies_from_browser: Option<String>,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,

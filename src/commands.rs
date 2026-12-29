@@ -6,6 +6,9 @@ use tokio::sync::{mpsc, watch};
 use crate::cli::Command;
 use crate::core::burner::{BurnOptions, Burner, DriveInfo, disc_wav_paths};
 use crate::core::converter::Converter;
+use crate::core::downloader::{
+    DownloadOptions, DownloadProgress, Downloader, resolve_download_dir,
+};
 use crate::core::error::ChevelleError;
 use crate::core::metadata::canonical::AlbumTagPlan;
 use crate::core::metadata::provider::OnlineMetadataClient;
@@ -391,6 +394,109 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                 println!(
                     "Burned CD {} on {} at {}x.",
                     out.disc_id, out.device, out.speed
+                );
+            }
+            Ok(())
+        }
+
+        Command::DownloadProbe {
+            url,
+            cookies_from_browser,
+            json,
+        } => {
+            let dl = Downloader::new()?;
+            let cookies = cookies_from_browser.or(prefs.download_cookies_browser);
+            let result = dl.probe(&url, cookies.as_deref()).await?;
+            if json {
+                print_json(&result)?;
+            } else {
+                println!(
+                    "{} ({}) — {} item(s)",
+                    result.title,
+                    if result.is_playlist {
+                        "Playlist"
+                    } else {
+                        "Single"
+                    },
+                    result.item_count
+                );
+                for item in &result.items {
+                    let dur = item
+                        .duration_seconds
+                        .map(format_mm_ss)
+                        .unwrap_or_else(|| "--:--".to_string());
+                    println!("  {:2}. {} ({})", item.index, item.title, dur);
+                }
+            }
+            Ok(())
+        }
+
+        Command::Download {
+            url,
+            dest,
+            format,
+            quality,
+            items,
+            skip_existing,
+            cookies_from_browser,
+            json,
+        } => {
+            let dl = Downloader::new()?;
+            let dest_dir = resolve_download_dir(
+                dest.as_deref(),
+                prefs.download_dir.as_deref(),
+                prefs.source_path.as_deref(),
+            );
+            let selected_indices = match items {
+                Some(raw) if !raw.trim().is_empty() => {
+                    let mut parsed = Vec::new();
+                    for part in raw.split(',') {
+                        let idx = part.trim().parse::<usize>().map_err(|_| {
+                            ChevelleError::InvalidArgument(format!(
+                                "Invalid playlist index: '{part}'"
+                            ))
+                        })?;
+                        if idx == 0 {
+                            return Err(ChevelleError::InvalidArgument(
+                                "Playlist indices are 1-based".into(),
+                            ));
+                        }
+                        parsed.push(idx);
+                    }
+                    Some(parsed)
+                }
+                _ => None,
+            };
+
+            let opts = DownloadOptions {
+                dest_dir,
+                format: format.map(Into::into).unwrap_or(prefs.download_format),
+                quality: quality.map(Into::into).unwrap_or(prefs.download_quality),
+                selected_indices,
+                skip_existing: skip_existing || prefs.download_skip_existing,
+                cookies_from_browser: cookies_from_browser.or(prefs.download_cookies_browser),
+            };
+
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let (tx, mut rx) = mpsc::unbounded_channel::<DownloadProgress>();
+            let printer = tokio::spawn(async move {
+                while let Some(p) = rx.recv().await {
+                    if !json && !p.message.is_empty() {
+                        eprintln!("{}", p.message);
+                    }
+                }
+            });
+
+            let summary = dl.download(&url, &opts, cancel_rx, tx).await?;
+            let _ = printer.await;
+
+            if json {
+                print_json(&summary)?;
+            } else {
+                println!(
+                    "Downloaded {} file(s) to {}",
+                    summary.downloaded_files.len(),
+                    summary.dest_dir.display()
                 );
             }
             Ok(())

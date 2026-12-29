@@ -10,6 +10,10 @@ use tokio::sync::{mpsc, watch};
 use crate::cli::Cli;
 use crate::core::burner::{BurnOptions, BurnPhase, BurnStatus, Burner, DriveInfo, disc_wav_paths};
 use crate::core::converter::{ConversionStatus, Converter};
+use crate::core::downloader::{
+    AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader, ProbeResult,
+    resolve_download_dir,
+};
 use crate::core::metadata::tagger::{describe_cover_bytes, read_embedded_cover};
 use crate::core::preferences::Preferences;
 use crate::core::splitter::{Disc, Splitter, Track, find_audio_files};
@@ -42,6 +46,7 @@ pub enum ActionButton {
     Convert,
     Burn,
     Erase,
+    Download,
     Settings,
     Refresh,
     Quit,
@@ -119,6 +124,25 @@ pub enum Modal {
         waiting_next_disc: bool,
         scroll: usize,
     },
+    Download {
+        url: String,
+        editing_url: bool,
+        dest_dir: PathBuf,
+        format: AudioFormat,
+        quality: AudioQuality,
+        skip_existing: bool,
+        probing: bool,
+        probe: Option<ProbeResult>,
+        selected_items: HashSet<usize>,
+        item_cursor: usize,
+        downloading: bool,
+        progress: f64,
+        status_text: String,
+        logs: Vec<String>,
+        finished: bool,
+        failed: bool,
+        scroll: usize,
+    },
 }
 
 /// Messages sent from background Tokio tasks back to the TUI loop.
@@ -133,6 +157,9 @@ pub enum BgEvent {
     },
     EraseUpdate(BurnStatus),
     EraseFinished(Result<(), String>),
+    DownloadProbeFinished(Result<ProbeResult, String>),
+    DownloadUpdate(DownloadProgress),
+    DownloadFinished(Result<PathBuf, String>),
 }
 
 /// Main TUI application state.
@@ -526,6 +553,98 @@ impl App {
                         }
                     }
                 }
+                BgEvent::DownloadProbeFinished(result) => {
+                    if let Some(Modal::Download {
+                        probing,
+                        probe,
+                        selected_items,
+                        item_cursor,
+                        editing_url,
+                        status_text,
+                        logs,
+                        failed,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        *probing = false;
+                        match result {
+                            Ok(res) => {
+                                *selected_items = res.items.iter().map(|i| i.index).collect();
+                                *item_cursor = 0;
+                                *editing_url = false;
+                                *failed = false;
+                                *status_text = format!(
+                                    "Found {} ({} item(s)). [Space] toggle, [F] format, [Q] quality, [D] download.",
+                                    res.title, res.item_count
+                                );
+                                logs.push(format!(
+                                    "[OK] Probed: {} ({} item(s))",
+                                    res.title, res.item_count
+                                ));
+                                *probe = Some(res);
+                            }
+                            Err(e) => {
+                                *failed = true;
+                                *status_text = format!("Probe failed: {e}");
+                                logs.push(format!("[ERROR] {e}"));
+                                self.set_status(format!("Probe failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
+                BgEvent::DownloadUpdate(p) => {
+                    if let Some(Modal::Download {
+                        progress,
+                        status_text,
+                        logs,
+                        failed,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if p.overall_percent > 0.0 {
+                            *progress = p.overall_percent;
+                        }
+                        if !p.message.is_empty() {
+                            *status_text = p.message.clone();
+                            logs.push(p.message);
+                        }
+                        if let Some(err) = p.error {
+                            *failed = true;
+                            logs.push(format!("[ERROR] {err}"));
+                        }
+                    }
+                }
+                BgEvent::DownloadFinished(result) => {
+                    self.active_cancel = None;
+                    if let Some(Modal::Download {
+                        downloading,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        *downloading = false;
+                        *finished = true;
+                        match result {
+                            Ok(dir) => {
+                                *progress = 100.0;
+                                *failed = false;
+                                logs.push(format!("[OK] Saved to {}", dir.display()));
+                                *status_text = "Download complete! Press [L] to load folder into Collection, or [Esc] to close.".to_string();
+                                self.set_status(format!("Downloaded to {}", dir.display()), false);
+                            }
+                            Err(e) => {
+                                *failed = true;
+                                logs.push(format!("[ERROR] {e}"));
+                                *status_text = format!("Download failed: {e}");
+                                self.set_status(format!("Download failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -730,6 +849,7 @@ impl App {
             KeyCode::Char('c') | KeyCode::Char('C') => self.action_convert(),
             KeyCode::Char('b') | KeyCode::Char('B') => self.action_open_burn_select(),
             KeyCode::Char('e') | KeyCode::Char('E') => self.action_erase_disc(),
+            KeyCode::Char('w') | KeyCode::Char('W') => self.action_open_download(),
             KeyCode::Char('f') | KeyCode::Char('F') => self.action_open_settings(),
             _ => {}
         }
@@ -805,6 +925,7 @@ impl App {
             ActionButton::Convert => self.action_convert(),
             ActionButton::Burn => self.action_open_burn_select(),
             ActionButton::Erase => self.action_erase_disc(),
+            ActionButton::Download => self.action_open_download(),
             ActionButton::Settings => self.action_open_settings(),
             ActionButton::Refresh => self.action_refresh(),
             ActionButton::Quit => self.should_quit = true,
@@ -1051,6 +1172,115 @@ impl App {
             normalize: self.prefs.normalize_audio,
             cd_text: self.prefs.cd_text,
             verify_after_burn: self.prefs.verify_after_burn,
+        });
+    }
+
+    pub fn action_open_download(&mut self) {
+        let dest_dir = resolve_download_dir(
+            None,
+            self.prefs.download_dir.as_deref(),
+            self.prefs.source_path.as_deref(),
+        );
+        self.modal = Some(Modal::Download {
+            url: String::new(),
+            editing_url: true,
+            dest_dir,
+            format: self.prefs.download_format,
+            quality: self.prefs.download_quality,
+            skip_existing: self.prefs.download_skip_existing,
+            probing: false,
+            probe: None,
+            selected_items: HashSet::new(),
+            item_cursor: 0,
+            downloading: false,
+            progress: 0.0,
+            status_text: "Paste or type a URL and press [Enter] to inspect playlist/audio."
+                .to_string(),
+            logs: Vec::new(),
+            finished: false,
+            failed: false,
+            scroll: 0,
+        });
+    }
+
+    fn spawn_download_probe(&mut self, url: String) {
+        let dl = match Downloader::new() {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e.to_string().replace('\n', " ");
+                if let Some(Modal::Download {
+                    probing,
+                    status_text,
+                    failed,
+                    logs,
+                    ..
+                }) = &mut self.modal
+                {
+                    *probing = false;
+                    *failed = true;
+                    *status_text = msg.clone();
+                    logs.push(format!("[ERROR] {msg}"));
+                }
+                self.set_status(msg, true);
+                return;
+            }
+        };
+        let cookies = self.prefs.download_cookies_browser.clone();
+        let bg_tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let res = dl
+                .probe(&url, cookies.as_deref())
+                .await
+                .map_err(|e| e.to_string());
+            let _ = bg_tx.send(BgEvent::DownloadProbeFinished(res));
+        });
+    }
+
+    fn spawn_download_run(
+        &mut self,
+        url: String,
+        dest_dir: PathBuf,
+        format: AudioFormat,
+        quality: AudioQuality,
+        skip_existing: bool,
+        selected_indices: Option<Vec<usize>>,
+    ) {
+        let dl = match Downloader::new() {
+            Ok(d) => d,
+            Err(e) => {
+                let msg = e.to_string().replace('\n', " ");
+                self.set_status(msg, true);
+                return;
+            }
+        };
+        let opts = DownloadOptions {
+            dest_dir: dest_dir.clone(),
+            format,
+            quality,
+            selected_indices,
+            skip_existing,
+            cookies_from_browser: self.prefs.download_cookies_browser.clone(),
+        };
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancel = Some(cancel_tx);
+        let bg_tx = self.bg_tx.clone();
+
+        tokio::spawn(async move {
+            let (st_tx, mut st_rx) = mpsc::unbounded_channel();
+            let fwd_tx = bg_tx.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(p) = st_rx.recv().await {
+                    let _ = fwd_tx.send(BgEvent::DownloadUpdate(p));
+                }
+            });
+
+            let res = dl
+                .download(&url, &opts, cancel_rx, st_tx)
+                .await
+                .map(|s| s.dest_dir)
+                .map_err(|e| e.to_string());
+            let _ = forwarder.await;
+            let _ = bg_tx.send(BgEvent::DownloadFinished(res));
         });
     }
 
@@ -1701,6 +1931,264 @@ impl App {
                     });
                 }
             },
+
+            Modal::Download {
+                mut url,
+                mut editing_url,
+                dest_dir,
+                mut format,
+                mut quality,
+                mut skip_existing,
+                mut probing,
+                probe,
+                mut selected_items,
+                mut item_cursor,
+                mut downloading,
+                progress,
+                mut status_text,
+                mut logs,
+                finished,
+                failed,
+                mut scroll,
+            } => {
+                if downloading {
+                    match key.code {
+                        KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Esc => {
+                            self.cancel_active_worker();
+                            status_text = "Cancelling download...".to_string();
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
+                        _ => {}
+                    }
+                    self.modal = Some(Modal::Download {
+                        url,
+                        editing_url,
+                        dest_dir,
+                        format,
+                        quality,
+                        skip_existing,
+                        probing,
+                        probe,
+                        selected_items,
+                        item_cursor,
+                        downloading,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        scroll,
+                    });
+                    return;
+                }
+
+                if finished {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter => return,
+                        KeyCode::Char('l') | KeyCode::Char('L') => {
+                            self.set_source_dir(dest_dir);
+                            return;
+                        }
+                        KeyCode::Up | KeyCode::Char('k') => scroll = scroll.saturating_sub(1),
+                        KeyCode::Down | KeyCode::Char('j') => scroll = scroll.saturating_add(1),
+                        _ => {}
+                    }
+                    self.modal = Some(Modal::Download {
+                        url,
+                        editing_url,
+                        dest_dir,
+                        format,
+                        quality,
+                        skip_existing,
+                        probing,
+                        probe,
+                        selected_items,
+                        item_cursor,
+                        downloading,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        scroll,
+                    });
+                    return;
+                }
+
+                if editing_url {
+                    match key.code {
+                        KeyCode::Esc => return,
+                        KeyCode::Enter => {
+                            let trimmed = url.trim().to_string();
+                            if !trimmed.is_empty() && !probing {
+                                probing = true;
+                                status_text = "Inspecting URL with yt-dlp...".to_string();
+                                logs.push(format!("Probing {trimmed}..."));
+                                self.modal = Some(Modal::Download {
+                                    url: trimmed.clone(),
+                                    editing_url: false,
+                                    dest_dir,
+                                    format,
+                                    quality,
+                                    skip_existing,
+                                    probing,
+                                    probe,
+                                    selected_items,
+                                    item_cursor,
+                                    downloading,
+                                    progress,
+                                    status_text,
+                                    logs,
+                                    finished,
+                                    failed,
+                                    scroll,
+                                });
+                                self.spawn_download_probe(trimmed);
+                                return;
+                            }
+                        }
+                        KeyCode::Backspace => {
+                            url.pop();
+                        }
+                        KeyCode::Char(c) => {
+                            url.push(c);
+                        }
+                        _ => {}
+                    }
+                    self.modal = Some(Modal::Download {
+                        url,
+                        editing_url,
+                        dest_dir,
+                        format,
+                        quality,
+                        skip_existing,
+                        probing,
+                        probe,
+                        selected_items,
+                        item_cursor,
+                        downloading,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        scroll,
+                    });
+                    return;
+                }
+
+                match key.code {
+                    KeyCode::Esc => return,
+                    KeyCode::Char('u') | KeyCode::Char('U') => {
+                        editing_url = true;
+                    }
+                    KeyCode::Char('f') | KeyCode::Char('F') => {
+                        format = format.next();
+                    }
+                    KeyCode::Char('q') | KeyCode::Char('Q') => {
+                        quality = quality.next();
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                        skip_existing = !skip_existing;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        item_cursor = item_cursor.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        if let Some(ref p) = probe
+                            && !p.items.is_empty()
+                            && item_cursor + 1 < p.items.len()
+                        {
+                            item_cursor += 1;
+                        }
+                    }
+                    KeyCode::Char(' ') => {
+                        if let Some(ref p) = probe
+                            && let Some(item) = p.items.get(item_cursor)
+                            && !selected_items.remove(&item.index)
+                        {
+                            selected_items.insert(item.index);
+                        }
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                        if let Some(ref p) = probe {
+                            if selected_items.len() == p.items.len() {
+                                selected_items.clear();
+                            } else {
+                                selected_items = p.items.iter().map(|i| i.index).collect();
+                            }
+                        }
+                    }
+                    KeyCode::Char('d') | KeyCode::Char('D') if !probing => {
+                        let indices: Option<Vec<usize>> = probe.as_ref().map(|p| {
+                            p.items
+                                .iter()
+                                .filter(|i| selected_items.contains(&i.index))
+                                .map(|i| i.index)
+                                .collect()
+                        });
+                        if indices.as_ref().is_some_and(|v| v.is_empty()) {
+                            status_text =
+                                "Select at least one track before downloading.".to_string();
+                        } else {
+                            downloading = true;
+                            status_text = "Starting yt-dlp download...".to_string();
+                            let run_url = url.clone();
+                            let run_dest = dest_dir.clone();
+                            self.modal = Some(Modal::Download {
+                                url,
+                                editing_url,
+                                dest_dir,
+                                format,
+                                quality,
+                                skip_existing,
+                                probing,
+                                probe,
+                                selected_items,
+                                item_cursor,
+                                downloading,
+                                progress,
+                                status_text,
+                                logs,
+                                finished,
+                                failed,
+                                scroll,
+                            });
+                            self.spawn_download_run(
+                                run_url,
+                                run_dest,
+                                format,
+                                quality,
+                                skip_existing,
+                                indices,
+                            );
+                            return;
+                        }
+                    }
+                    _ => {}
+                }
+
+                self.modal = Some(Modal::Download {
+                    url,
+                    editing_url,
+                    dest_dir,
+                    format,
+                    quality,
+                    skip_existing,
+                    probing,
+                    probe,
+                    selected_items,
+                    item_cursor,
+                    downloading,
+                    progress,
+                    status_text,
+                    logs,
+                    finished,
+                    failed,
+                    scroll,
+                });
+            }
         }
     }
 
