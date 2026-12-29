@@ -485,3 +485,100 @@ fn test_parse_filename_query_cleans_ytdlp_restrict_filenames() {
         (None, "Losing My Religion".to_string())
     );
 }
+
+#[test]
+fn test_unify_album_matches_ytdlp_filenames_without_recording_mbid() {
+    let slippery = ReleaseCandidate {
+        release_mbid: "rel-slippery-1986".into(),
+        release_group_mbid: "rg-slippery".into(),
+        title: "Slippery When Wet".into(),
+        album_artist: "Bon Jovi".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1986-08-18".into()),
+        first_release_date: Some("1986-08-18".into()),
+        country: Some("US".into()),
+        disc_count: 1,
+        tracks: vec![
+            ReleaseTrack {
+                recording_mbid: "rec-bad-name".into(),
+                title: "You Give Love a Bad Name".into(),
+                artist: "Bon Jovi".into(),
+                track_number: 2,
+                disc_number: 1,
+                duration_seconds: Some(223.0),
+                isrc: None,
+            },
+            ReleaseTrack {
+                recording_mbid: "rec-prayer".into(),
+                title: "Livin’ on a Prayer".into(),
+                artist: "Bon Jovi".into(),
+                track_number: 3,
+                disc_number: 1,
+                duration_seconds: Some(249.0),
+                isrc: None,
+            },
+            ReleaseTrack {
+                recording_mbid: "rec-goodbye".into(),
+                title: "Never Say Goodbye".into(),
+                artist: "Bon Jovi".into(),
+                track_number: 9,
+                disc_number: 1,
+                duration_seconds: Some(289.0),
+                isrc: None,
+            },
+        ],
+        genre: Some("Rock".into()),
+        match_confidence: 1.0,
+        from_text_fallback: false,
+    };
+
+    let files = vec![
+        LocalTrackInput {
+            path: PathBuf::from("/home/avw/Music/01_Bon_Jovi_-_Livin_On_A_Prayer.mp3"),
+            duration_seconds: 251.0,
+            current_tags: TagSnapshot::default(),
+            recording_mbid: None,
+        },
+        LocalTrackInput {
+            path: PathBuf::from("/home/avw/Music/02_Bon_Jovi_-_You_Give_Love_a_Bad_Name_HD.mp3"),
+            duration_seconds: 224.0,
+            current_tags: TagSnapshot::default(),
+            recording_mbid: None,
+        },
+        LocalTrackInput {
+            path: PathBuf::from(
+                "/home/avw/Music/03_Bon_Jovi_-_Never_Say_Goodbye_Official_Music_Video.mp3",
+            ),
+            duration_seconds: 295.0,
+            current_tags: TagSnapshot::default(),
+            recording_mbid: None,
+        },
+        LocalTrackInput {
+            path: PathBuf::from(
+                "/home/avw/Music/08_Alphaville_-_Forever_Young_Official_Video_HD.mp3",
+            ),
+            duration_seconds: 226.0,
+            current_tags: TagSnapshot::default(),
+            recording_mbid: None,
+        },
+    ];
+
+    let plan = unify_album(&files, &slippery, None);
+    assert_eq!(plan.file_plans.len(), 3);
+    assert_eq!(plan.unmatched_files.len(), 1);
+    assert_eq!(plan.missing_tracks.len(), 0);
+    assert_eq!(
+        plan.file_plans[0].after.title.as_deref(),
+        Some("Livin’ on a Prayer")
+    );
+    assert_eq!(
+        plan.file_plans[1].after.title.as_deref(),
+        Some("You Give Love a Bad Name")
+    );
+    assert_eq!(
+        plan.file_plans[2].after.title.as_deref(),
+        Some("Never Say Goodbye")
+    );
+}

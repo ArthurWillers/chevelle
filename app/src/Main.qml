@@ -785,9 +785,9 @@ ApplicationWindow {
                                             width: ListView.view.width - 6
                                             implicitHeight: candCol.implicitHeight + 20
                                             radius: Math.max(4, theme.radius)
-                                            color: isFocused ? win.elevatedBg : win.surfaceBg
+                                            color: isFocused ? Qt.tint(win.surfaceBg, Qt.alpha(theme.accent, 0.14)) : win.surfaceBg
                                             border.color: isFocused ? theme.accent : win.borderCol
-                                            border.width: 1
+                                            border.width: isFocused ? 1.5 : 1
 
                                             MouseArea {
                                                 anchors.fill: parent

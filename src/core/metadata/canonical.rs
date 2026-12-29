@@ -3,6 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::metadata::provider::parse_filename_query;
 use crate::core::metadata::tagger::TagSnapshot;
 
 /// Default minimum confidence (0.0..=1.0) required to auto-select a canonical release.
@@ -504,35 +505,98 @@ fn find_matching_track(
         return Some((idx, "recording_mbid".to_string()));
     }
 
-    // 2. Normalized title match (from existing tag or filename stem)
-    let file_title = file
-        .current_tags
-        .title
-        .clone()
-        .or_else(|| {
-            file.path
-                .file_stem()
-                .map(|s| s.to_string_lossy().into_owned())
-        })
+    // Extract cleaned artist & title from filename (handles yt-dlp `_` and video suffixes)
+    let stem = file
+        .path
+        .file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
         .unwrap_or_default();
-    let norm_file = normalize_title(&file_title);
+    let (inferred_artist, inferred_title) = parse_filename_query(&stem);
 
-    if !norm_file.is_empty()
-        && let Some((idx, _)) = tracks.iter().enumerate().find(|(i, t)| {
-            if used.contains(i) {
-                return false;
-            }
-            let norm_t = normalize_title(&t.title);
-            !norm_t.is_empty() && (norm_file == norm_t || norm_file.contains(&norm_t))
-        })
+    let file_artist = file
+        .current_tags
+        .artist
+        .clone()
+        .filter(|s| !s.trim().is_empty())
+        .or(inferred_artist);
+    let norm_file_artist = file_artist.as_deref().map(normalize_title);
+
+    let artist_compatible = |track_artist: &str| -> bool {
+        let Some(ref fa) = norm_file_artist else {
+            return true;
+        };
+        if fa.is_empty() {
+            return true;
+        }
+        let ta = normalize_title(track_artist);
+        ta.is_empty() || fa == &ta || fa.contains(&ta) || ta.contains(fa)
+    };
+
+    // Candidate title strings: existing tag title first, then cleaned filename title
+    let mut title_candidates = Vec::new();
+    if let Some(ref tag_title) = file.current_tags.title
+        && !tag_title.trim().is_empty()
     {
-        return Some((idx, "title".to_string()));
+        let norm = normalize_title(tag_title);
+        if !norm.is_empty() {
+            title_candidates.push(norm);
+        }
+        let (_, cleaned_tag) = parse_filename_query(tag_title);
+        let norm_cleaned = normalize_title(&cleaned_tag);
+        if !norm_cleaned.is_empty() && !title_candidates.contains(&norm_cleaned) {
+            title_candidates.push(norm_cleaned);
+        }
+    }
+    let norm_inferred = normalize_title(&inferred_title);
+    if !norm_inferred.is_empty() && !title_candidates.contains(&norm_inferred) {
+        title_candidates.push(norm_inferred);
+    }
+
+    // 2. Normalized title match (exact first, then safe substring; prefers duration within 5s)
+    for norm_file in &title_candidates {
+        let mut exact_matches: Vec<usize> = tracks
+            .iter()
+            .enumerate()
+            .filter(|(i, t)| {
+                !used.contains(i)
+                    && artist_compatible(&t.artist)
+                    && normalize_title(&t.title) == *norm_file
+            })
+            .map(|(i, _)| i)
+            .collect();
+
+        if !exact_matches.is_empty() {
+            exact_matches.sort_by(|&a, &b| {
+                let da = tracks[a]
+                    .duration_seconds
+                    .map(|d| (d - file.duration_seconds).abs())
+                    .unwrap_or(f64::MAX);
+                let db = tracks[b]
+                    .duration_seconds
+                    .map(|d| (d - file.duration_seconds).abs())
+                    .unwrap_or(f64::MAX);
+                da.total_cmp(&db)
+            });
+            return Some((exact_matches[0], "title".to_string()));
+        }
+
+        if norm_file.len() >= 4
+            && let Some((idx, _)) = tracks.iter().enumerate().find(|(i, t)| {
+                if used.contains(i) || !artist_compatible(&t.artist) {
+                    return false;
+                }
+                let norm_t = normalize_title(&t.title);
+                norm_t.len() >= 4 && (norm_file.contains(&norm_t) || norm_t.contains(norm_file))
+            })
+        {
+            return Some((idx, "title".to_string()));
+        }
     }
 
     // 3. Track number + duration within 5 seconds
     if let Some(tn) = file.current_tags.track_number
         && let Some((idx, _)) = tracks.iter().enumerate().find(|(i, t)| {
-            if used.contains(i) || t.track_number != tn {
+            if used.contains(i) || t.track_number != tn || !artist_compatible(&t.artist) {
                 return false;
             }
             t.duration_seconds
@@ -550,10 +614,16 @@ fn normalize_title(s: &str) -> String {
     let stripped = s.trim().trim_start_matches(|c: char| {
         c.is_ascii_digit() || c == '.' || c == '-' || c == '_' || c == ' '
     });
-    stripped
-        .chars()
-        .filter(|c| c.is_alphanumeric() || c.is_whitespace())
-        .collect::<String>()
+    let mut cleaned = String::with_capacity(stripped.len());
+    for ch in stripped.chars() {
+        match ch {
+            '\'' | '\u{2019}' | '\u{2018}' | '`' => {} // drop apostrophes without splitting words
+            '_' | '-' | '/' | '.' | ':' => cleaned.push(' '),
+            c if c.is_alphanumeric() || c.is_whitespace() => cleaned.push(c),
+            _ => {}
+        }
+    }
+    cleaned
         .to_lowercase()
         .split_whitespace()
         .collect::<Vec<_>>()
