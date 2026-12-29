@@ -43,7 +43,7 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3), // Brand header
-            Constraint::Length(6), // 4 nav items
+            Constraint::Length(7), // 5 nav items
             Constraint::Min(1),    // Spacer
             Constraint::Length(8), // Status footer (drive + tools + theme)
         ])
@@ -62,18 +62,20 @@ fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
     ]);
     frame.render_widget(brand, rows[0]);
 
-    // Navigation (4 unified sections matching chevelle-desktop)
+    // Navigation (5 unified sections matching chevelle-desktop)
     let nav_items = [
         (ActiveSection::Collection, "1", "Colecao"),
         (ActiveSection::Tagging, "2", "Etiquetar"),
         (ActiveSection::Discs, "3", "Discos"),
         (ActiveSection::Download, "4", "Baixar"),
+        (ActiveSection::Settings, "5", "Configuracoes"),
     ];
 
     app.sidebar_rects.clear();
     let nav_rects = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
+            Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
@@ -165,6 +167,7 @@ fn draw_main_area(frame: &mut Frame, app: &mut App, area: Rect) {
         ActiveSection::Tagging => draw_tagging_view(frame, app, cols[1]),
         ActiveSection::Discs => draw_discs_view(frame, app, cols[1]),
         ActiveSection::Download => draw_download_view(frame, app, cols[1]),
+        ActiveSection::Settings => draw_settings_view(frame, app, cols[1]),
     }
 
     draw_status_bar(frame, app, cols[2]);
@@ -194,6 +197,10 @@ fn draw_section_header(frame: &mut Frame, app: &App, area: Rect) {
         ActiveSection::Download => (
             "4 · Baixar (yt-dlp)",
             "[U] URL  [Enter/P] Carregar playlist  [Space] Marcar  [A] Todas/Nenhuma  [D] Baixar",
+        ),
+        ActiveSection::Settings => (
+            "5 · Configuracoes (XDG config.toml)",
+            "[Up/Down] Campo  [Enter/Space] Editar/Alternar  [V] Mostrar/Ocultar chave  [S] Salvar",
         ),
     };
 
@@ -436,6 +443,18 @@ fn draw_tagging_view(frame: &mut Frame, app: &mut App, area: Rect) {
                 }
             ),
             Style::default().fg(if app.tools.fpcalc { t.ok } else { t.warn }),
+        )),
+        Line::from(Span::styled(
+            if app.prefs.acoustid_api_key.is_some() {
+                "AcoustID key: configurada"
+            } else {
+                "AcoustID key: ausente -> [5] Abrir Configuracoes"
+            },
+            Style::default().fg(if app.prefs.acoustid_api_key.is_some() {
+                t.ok
+            } else {
+                t.warn
+            }),
         )),
         Line::from(""),
         Line::from(Span::styled(
@@ -942,6 +961,141 @@ fn draw_download_view(frame: &mut Frame, app: &App, area: Rect) {
     frame.render_widget(
         Paragraph::new(action_hint).style(Style::default().fg(t.muted)),
         rows[3],
+    );
+}
+
+fn draw_settings_view(frame: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let p = &app.prefs;
+    let st = &app.settings;
+
+    let api_display = match p.acoustid_api_key.as_deref() {
+        Some(k) if !k.is_empty() => {
+            if st.show_api_key {
+                k.to_string()
+            } else {
+                "••••••••••••".to_string()
+            }
+        }
+        _ => "(nao configurada)".to_string(),
+    };
+
+    let rows: [(&str, String); 15] = [
+        (
+            "Pasta da colecao (source_path)",
+            p.source_path
+                .as_ref()
+                .map(|x| x.display().to_string())
+                .unwrap_or_else(|| "(nenhuma)".into()),
+        ),
+        (
+            "Pasta de download (download_dir)",
+            p.download_dir
+                .as_ref()
+                .map(|x| x.display().to_string())
+                .unwrap_or_else(|| "(padrao ~/Music)".into()),
+        ),
+        ("AcoustID API key ([V] mostrar/ocultar)", api_display),
+        (
+            "Download · Formato padrao",
+            p.download_format.as_str().to_string(),
+        ),
+        (
+            "Download · Qualidade / bitrate",
+            p.download_quality.as_str().to_string(),
+        ),
+        (
+            "Download · Subpasta da playlist",
+            format!("[{}]", on_off(p.download_playlist_subfolder)),
+        ),
+        (
+            "Download · Pular ja baixados",
+            format!("[{}]", on_off(p.download_skip_existing)),
+        ),
+        (
+            "Download · Cookies navegador (opcional)",
+            p.download_cookies_browser
+                .clone()
+                .unwrap_or_else(|| "(desativado)".into()),
+        ),
+        (
+            "Gravacao · Dispositivo (burn_device)",
+            p.burn_device.clone(),
+        ),
+        ("Gravacao · Velocidade", format!("{}x", p.burn_speed)),
+        (
+            "Gravacao · Ejetar ao terminar",
+            format!("[{}]", on_off(p.burn_eject)),
+        ),
+        (
+            "Gravacao · Normalizar audio",
+            format!("[{}]", on_off(p.normalize_audio)),
+        ),
+        ("Gravacao · CD-Text", format!("[{}]", on_off(p.cd_text))),
+        (
+            "Gravacao · Verificacao pos-gravacao",
+            format!("[{}]", on_off(p.verify_after_burn)),
+        ),
+        (
+            "Gravacao · Modo de divisao",
+            p.split_mode.label().to_string(),
+        ),
+    ];
+
+    let mut lines = vec![
+        Line::from(Span::styled(
+            format!(
+                " fpcalc: {}  |  Chave gratuita: https://acoustid.org/new-application  |  Instalar: sudo pacman -S chromaprint",
+                if app.tools.fpcalc { "OK" } else { "ausente" }
+            ),
+            Style::default().fg(if app.tools.fpcalc { t.ok } else { t.warn }),
+        )),
+        Line::from(""),
+    ];
+
+    for (idx, (label, val)) in rows.iter().enumerate() {
+        let selected = idx == st.cursor;
+        let shown_val = if selected && st.editing {
+            format!("{}_ [EDITANDO]", st.edit_buf)
+        } else {
+            val.clone()
+        };
+        let style = if selected {
+            Style::default()
+                .fg(t.accent_fg)
+                .bg(t.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.fg)
+        };
+        lines.push(Line::from(Span::styled(
+            format!(
+                " {} {:<40} {}",
+                if selected { ">" } else { " " },
+                label,
+                shown_val
+            ),
+            style,
+        )));
+    }
+
+    if let Some(ref fb) = st.feedback {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            format!(" {fb}"),
+            Style::default().fg(t.ok).add_modifier(Modifier::BOLD),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.border))
+                .title(" Preferencias (salvas em ~/.config/chevelle/config.toml) ")
+                .style(Style::default().bg(t.surface)),
+        ),
+        area,
     );
 }
 

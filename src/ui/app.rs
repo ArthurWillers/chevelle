@@ -30,13 +30,24 @@ pub enum TargetMedia {
     UsbPendrive,
 }
 
-/// Unified top-level sections matching `chevelle-desktop` (1..4).
+/// Unified top-level sections matching `chevelle-desktop` (1..5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveSection {
     Collection,
     Tagging,
     Discs,
     Download,
+    Settings,
+}
+
+/// Interactive state for Section 5 (Settings) in the TUI.
+#[derive(Debug, Clone, Default)]
+pub struct SettingsPaneState {
+    pub cursor: usize,
+    pub editing: bool,
+    pub edit_buf: String,
+    pub show_api_key: bool,
+    pub feedback: Option<String>,
 }
 
 /// Detected availability of external CLI dependencies shown in sidebar footer.
@@ -279,6 +290,9 @@ pub struct App {
     // Unified Download section state (Section 4)
     pub download: DownloadPaneState,
 
+    // Unified Settings section state (Section 5)
+    pub settings: SettingsPaneState,
+
     // Detected optical drives
     pub detected_drives: Vec<DriveInfo>,
 
@@ -395,6 +409,7 @@ impl App {
                 finished_dir: None,
                 error: None,
             },
+            settings: SettingsPaneState::default(),
             detected_drives: Vec::new(),
             image_picker: Picker::from_fontsize((8, 16)),
             cover_protocol: None,
@@ -996,7 +1011,51 @@ impl App {
             return;
         }
 
-        // Unified section switching (1..4) matching chevelle-desktop
+        // Section 5 (Settings) text editing mode
+        if self.section == ActiveSection::Settings && self.settings.editing {
+            match key.code {
+                KeyCode::Esc => {
+                    self.settings.editing = false;
+                }
+                KeyCode::Enter => {
+                    let val = self.settings.edit_buf.trim().to_string();
+                    match self.settings.cursor {
+                        0 => {
+                            self.prefs.source_path = (!val.is_empty()).then(|| PathBuf::from(&val));
+                        }
+                        1 => {
+                            self.prefs.download_dir =
+                                (!val.is_empty()).then(|| PathBuf::from(&val));
+                            if let Some(ref d) = self.prefs.download_dir {
+                                self.download.dest_dir = d.clone();
+                            }
+                        }
+                        2 => {
+                            self.prefs.acoustid_api_key = (!val.is_empty()).then_some(val);
+                        }
+                        7 => {
+                            self.prefs.download_cookies_browser = (!val.is_empty()).then_some(val);
+                        }
+                        8 if !val.is_empty() => {
+                            self.prefs.burn_device = val;
+                        }
+                        _ => {}
+                    }
+                    self.settings.editing = false;
+                    self.save_settings_pane();
+                }
+                KeyCode::Backspace => {
+                    self.settings.edit_buf.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.settings.edit_buf.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Unified section switching (1..5) matching chevelle-desktop
         match key.code {
             KeyCode::Char('1') => {
                 self.section = ActiveSection::Collection;
@@ -1017,12 +1076,135 @@ impl App {
                 }
                 return;
             }
+            KeyCode::Char('5') => {
+                self.section = ActiveSection::Settings;
+                self.settings.feedback = None;
+                return;
+            }
             KeyCode::Char('t') | KeyCode::Char('T') => {
                 self.theme.reload();
                 self.set_status(format!("Theme reloaded: {}", self.theme.label()), false);
                 return;
             }
             _ => {}
+        }
+
+        // Section 5 (Settings) navigation and editing
+        if self.section == ActiveSection::Settings {
+            const TOTAL_ROWS: usize = 15;
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => {
+                    self.cancel_active_worker();
+                    self.should_quit = true;
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.settings.cursor = self.settings.cursor.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if self.settings.cursor + 1 < TOTAL_ROWS {
+                        self.settings.cursor += 1;
+                    }
+                }
+                KeyCode::Char('v') | KeyCode::Char('V') => {
+                    self.settings.show_api_key = !self.settings.show_api_key;
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.save_settings_pane();
+                }
+                KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Right | KeyCode::Left => {
+                    match self.settings.cursor {
+                        0 => {
+                            self.settings.edit_buf = self
+                                .prefs
+                                .source_path
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            self.settings.editing = true;
+                        }
+                        1 => {
+                            self.settings.edit_buf = self
+                                .prefs
+                                .download_dir
+                                .as_ref()
+                                .map(|p| p.display().to_string())
+                                .unwrap_or_default();
+                            self.settings.editing = true;
+                        }
+                        2 => {
+                            self.settings.edit_buf =
+                                self.prefs.acoustid_api_key.clone().unwrap_or_default();
+                            self.settings.editing = true;
+                        }
+                        3 => {
+                            self.prefs.download_format = self.prefs.download_format.next();
+                            self.download.format = self.prefs.download_format;
+                            self.save_settings_pane();
+                        }
+                        4 => {
+                            self.prefs.download_quality = self.prefs.download_quality.next();
+                            self.download.quality = self.prefs.download_quality;
+                            self.save_settings_pane();
+                        }
+                        5 => {
+                            self.prefs.download_playlist_subfolder =
+                                !self.prefs.download_playlist_subfolder;
+                            self.download.create_playlist_subfolder =
+                                self.prefs.download_playlist_subfolder;
+                            self.save_settings_pane();
+                        }
+                        6 => {
+                            self.prefs.download_skip_existing = !self.prefs.download_skip_existing;
+                            self.download.skip_existing = self.prefs.download_skip_existing;
+                            self.save_settings_pane();
+                        }
+                        7 => {
+                            self.settings.edit_buf = self
+                                .prefs
+                                .download_cookies_browser
+                                .clone()
+                                .unwrap_or_default();
+                            self.settings.editing = true;
+                        }
+                        8 => {
+                            self.settings.edit_buf = self.prefs.burn_device.clone();
+                            self.settings.editing = true;
+                        }
+                        9 => {
+                            let idx = SPEED_OPTIONS
+                                .iter()
+                                .position(|&s| s == self.prefs.burn_speed)
+                                .unwrap_or(2);
+                            let next = (idx + 1) % SPEED_OPTIONS.len();
+                            self.prefs.burn_speed = SPEED_OPTIONS[next];
+                            self.save_settings_pane();
+                        }
+                        10 => {
+                            self.prefs.burn_eject = !self.prefs.burn_eject;
+                            self.save_settings_pane();
+                        }
+                        11 => {
+                            self.prefs.normalize_audio = !self.prefs.normalize_audio;
+                            self.save_settings_pane();
+                        }
+                        12 => {
+                            self.prefs.cd_text = !self.prefs.cd_text;
+                            self.save_settings_pane();
+                        }
+                        13 => {
+                            self.prefs.verify_after_burn = !self.prefs.verify_after_burn;
+                            self.save_settings_pane();
+                        }
+                        14 => {
+                            self.prefs.split_mode = self.prefs.split_mode.toggle();
+                            self.save_settings_pane();
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+            return;
         }
 
         // Section 4 (Download) dedicated shortcuts
@@ -1558,29 +1740,23 @@ impl App {
         });
     }
 
-    pub fn action_open_settings(&mut self) {
-        self.spawn_drive_detection();
-        let drive_idx = self
-            .detected_drives
-            .iter()
-            .position(|d| d.device == self.prefs.burn_device)
-            .unwrap_or(0);
-        let speed_idx = SPEED_OPTIONS
-            .iter()
-            .position(|&s| s == self.prefs.burn_speed)
-            .unwrap_or(2); // 4x
+    fn save_settings_pane(&mut self) {
+        match self.prefs.save() {
+            Ok(()) => {
+                self.settings.feedback = Some("Salvo em config.toml".to_string());
+                self.set_status("Settings saved to XDG config.", false);
+            }
+            Err(e) => {
+                let msg = format!("Erro ao salvar: {e}");
+                self.settings.feedback = Some(msg.clone());
+                self.set_status(msg, true);
+            }
+        }
+    }
 
-        self.modal = Some(Modal::Settings {
-            selected_row: 0,
-            device_input: self.prefs.burn_device.clone(),
-            editing_device: false,
-            drive_idx,
-            speed_idx,
-            eject: self.prefs.burn_eject,
-            normalize: self.prefs.normalize_audio,
-            cd_text: self.prefs.cd_text,
-            verify_after_burn: self.prefs.verify_after_burn,
-        });
+    pub fn action_open_settings(&mut self) {
+        self.section = ActiveSection::Settings;
+        self.settings.feedback = None;
     }
 
     pub fn action_export_usb(&mut self) {
