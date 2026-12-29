@@ -349,4 +349,25 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Read current Chevelle preferences from XDG config (or --config path).
+    ConfigGet {
+        /// Optional explicit config.toml path (defaults to XDG config).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Persist Chevelle preferences JSON read from stdin (never passes secrets via argv).
+    ConfigSet {
+        /// Optional explicit config.toml path (defaults to XDG config).
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Read JSON preferences payload from stdin.
+        #[arg(long)]
+        stdin: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
 }

@@ -12,7 +12,7 @@ use crate::core::downloader::{
 };
 use crate::core::error::ChevelleError;
 use crate::core::metadata::canonical::AlbumTagPlan;
-use crate::core::metadata::provider::OnlineMetadataClient;
+use crate::core::metadata::provider::{OnlineMetadataClient, find_fpcalc};
 use crate::core::metadata::tagger::{
     apply_album_plan_with_backup, default_backup_dir, undo_tag_backup,
 };
@@ -85,6 +85,19 @@ struct BurnOutput {
     speed: u32,
     verified: bool,
     success: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct ConfigGetOutput {
+    config_path: Option<PathBuf>,
+    fpcalc_available: bool,
+    preferences: Preferences,
+}
+
+#[derive(Debug, Serialize)]
+struct ConfigSetOutput {
+    saved: bool,
+    config_path: Option<PathBuf>,
 }
 
 /// Execute a headless CLI subcommand and write human or JSON output to stdout.
@@ -631,6 +644,89 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                     result.total_bytes as f64 / (1024.0 * 1024.0),
                     result.dest_dir.display()
                 );
+            }
+            Ok(())
+        }
+
+        Command::ConfigGet { config, json } => {
+            let config_path = config.or_else(Preferences::default_config_path);
+            let loaded = match config_path.as_deref() {
+                Some(p) => Preferences::load_from_paths(p, None).preferences,
+                None => Preferences::load().preferences,
+            };
+            let out = ConfigGetOutput {
+                config_path,
+                fpcalc_available: find_fpcalc().is_some(),
+                preferences: loaded,
+            };
+            if json {
+                print_json(&out)?;
+            } else {
+                println!(
+                    "Config: {} (device={}, speed={}x, format={})",
+                    out.config_path
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "(default)".into()),
+                    out.preferences.burn_device,
+                    out.preferences.burn_speed,
+                    out.preferences.download_format.as_str()
+                );
+            }
+            Ok(())
+        }
+
+        Command::ConfigSet {
+            config,
+            stdin,
+            json,
+        } => {
+            if !stdin {
+                return Err(ChevelleError::InvalidArgument(
+                    "Pass --stdin and pipe JSON preferences via standard input.".into(),
+                ));
+            }
+            use std::io::Read;
+            let mut raw = String::new();
+            std::io::stdin().read_to_string(&mut raw)?;
+            let mut new_prefs: Preferences = serde_json::from_str(&raw).map_err(|_| {
+                // Intentionally omit raw input from error so API keys are never leaked in logs.
+                ChevelleError::InvalidArgument("Invalid JSON preferences payload.".into())
+            })?;
+            if new_prefs
+                .acoustid_api_key
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                new_prefs.acoustid_api_key = None;
+            }
+            if new_prefs
+                .download_cookies_browser
+                .as_deref()
+                .is_some_and(|s| s.trim().is_empty())
+            {
+                new_prefs.download_cookies_browser = None;
+            }
+            if new_prefs.burn_speed == 0 {
+                new_prefs.burn_speed = 4;
+            }
+
+            let config_path = config.or_else(Preferences::default_config_path);
+            match config_path.as_deref() {
+                Some(p) => new_prefs
+                    .save_to_path(p)
+                    .map_err(ChevelleError::InvalidArgument)?,
+                None => new_prefs.save().map_err(ChevelleError::InvalidArgument)?,
+            }
+
+            let out = ConfigSetOutput {
+                saved: true,
+                config_path,
+            };
+            if json {
+                print_json(&out)?;
+            } else {
+                println!("Preferences saved.");
             }
             Ok(())
         }
