@@ -12,14 +12,23 @@ use crate::core::burner::{BurnOptions, BurnPhase, BurnStatus, Burner, DriveInfo,
 use crate::core::converter::{ConversionStatus, Converter};
 use crate::core::downloader::{
     AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader, ItemDownloadStatus,
-    ProbeResult, resolve_download_dir,
+    ProbeResult, mark_downloaded_items, resolve_download_dir,
 };
 use crate::core::metadata::tagger::{describe_cover_bytes, read_embedded_cover};
 use crate::core::preferences::Preferences;
 use crate::core::splitter::{Disc, Splitter, Track, find_audio_files};
+use crate::core::usb::{UsbCapacity, UsbLayout, UsbPlan, export_usb, plan_usb};
 use crate::ui::theme::UiTheme;
 
 pub const SPEED_OPTIONS: &[u32] = &[1, 2, 4, 8, 12, 16, 24, 32, 48];
+
+/// Target media mode in Section 3 (Discs / Pendrive).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetMedia {
+    #[default]
+    AudioCd,
+    UsbPendrive,
+}
 
 /// Unified top-level sections matching `chevelle-desktop` (1..4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -257,6 +266,10 @@ pub struct App {
     // Loaded tracks and split plan
     pub tracks: Vec<Track>,
     pub discs: Vec<Disc>,
+    pub target_media: TargetMedia,
+    pub usb_capacity: UsbCapacity,
+    pub usb_layout: UsbLayout,
+    pub usb_plan: Option<UsbPlan>,
     pub preview_scroll: usize,
     pub disc_states: HashMap<usize, DiscBurnState>,
     pub failed_disc_id: Option<usize>,
@@ -349,6 +362,10 @@ impl App {
             browser_scroll: 0,
             tracks: Vec::new(),
             discs: Vec::new(),
+            target_media: TargetMedia::AudioCd,
+            usb_capacity: UsbCapacity::Gb8,
+            usb_layout: UsbLayout::Flat,
+            usb_plan: None,
             preview_scroll: 0,
             disc_states: HashMap::new(),
             failed_disc_id: None,
@@ -674,13 +691,28 @@ impl App {
                     self.download.probing = false;
                     match result {
                         Ok(res) => {
-                            self.download.selected_items =
-                                res.items.iter().map(|i| i.index).collect();
+                            // Uncheck tracks already in archive by default so user sees what is new;
+                            // if all are already downloaded, keep them unchecked until user toggles or forces redownload.
+                            self.download.selected_items = res
+                                .items
+                                .iter()
+                                .filter(|i| !i.already_downloaded)
+                                .map(|i| i.index)
+                                .collect();
+                            let already_count =
+                                res.items.iter().filter(|i| i.already_downloaded).count();
                             self.download.item_progress.clear();
                             for it in &res.items {
-                                self.download
-                                    .item_progress
-                                    .insert(it.index, DownloadItemProgress::default());
+                                let st = if it.already_downloaded {
+                                    DownloadItemProgress {
+                                        status: ItemDownloadStatus::Skipped,
+                                        percent: 100.0,
+                                        ..Default::default()
+                                    }
+                                } else {
+                                    DownloadItemProgress::default()
+                                };
+                                self.download.item_progress.insert(it.index, st);
                             }
                             self.download.item_cursor = 0;
                             self.download.editing_url = false;
@@ -689,8 +721,8 @@ impl App {
                             self.download.overall_percent = 0.0;
                             self.set_status(
                                 format!(
-                                    "Playlist loaded: {} ({} track(s)). [Space] toggle · [A] all/none · [D] download",
-                                    res.title, res.item_count
+                                    "Playlist loaded: {} ({} track(s), {} already downloaded). [Space] toggle · [A] all/none · [S] redownload · [D] download",
+                                    res.title, res.item_count, already_count
                                 ),
                                 false,
                             );
@@ -856,6 +888,7 @@ impl App {
                 self.tracks = loaded.tracks;
                 let split = self.splitter.split(&self.tracks, self.prefs.split_mode);
                 self.discs = split.discs;
+                self.usb_plan = Some(plan_usb(&self.tracks, self.usb_capacity, self.usb_layout));
                 self.disc_states.clear();
                 self.failed_disc_id = None;
                 self.preview_scroll = 0;
@@ -1107,7 +1140,50 @@ impl App {
         }
 
         match key.code {
-            KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
+            KeyCode::Char('q') | KeyCode::Char('Q') => {
+                self.cancel_active_worker();
+                self.should_quit = true;
+            }
+            KeyCode::Char('g') | KeyCode::Char('G') if self.section == ActiveSection::Discs => {
+                self.target_media = match self.target_media {
+                    TargetMedia::AudioCd => TargetMedia::UsbPendrive,
+                    TargetMedia::UsbPendrive => TargetMedia::AudioCd,
+                };
+                if !self.tracks.is_empty() {
+                    self.usb_plan =
+                        Some(plan_usb(&self.tracks, self.usb_capacity, self.usb_layout));
+                }
+                self.set_status(
+                    format!(
+                        "Target media: {}",
+                        match self.target_media {
+                            TargetMedia::AudioCd => "Audio CD (~80 min)",
+                            TargetMedia::UsbPendrive => "USB Pendrive",
+                        }
+                    ),
+                    false,
+                );
+            }
+            KeyCode::Char('k') | KeyCode::Char('K')
+                if self.section == ActiveSection::Discs
+                    && self.target_media == TargetMedia::UsbPendrive =>
+            {
+                self.usb_capacity = self.usb_capacity.next();
+                if !self.tracks.is_empty() {
+                    self.usb_plan =
+                        Some(plan_usb(&self.tracks, self.usb_capacity, self.usb_layout));
+                }
+                self.set_status(
+                    format!("USB capacity: {}", self.usb_capacity.label()),
+                    false,
+                );
+            }
+            KeyCode::Char('x') | KeyCode::Char('X')
+                if self.section == ActiveSection::Discs
+                    && self.target_media == TargetMedia::UsbPendrive =>
+            {
+                self.action_export_usb();
+            }
             KeyCode::Tab => {
                 self.focus = match self.focus {
                     FocusPane::Browser => FocusPane::DiscPreview,
@@ -1299,6 +1375,14 @@ impl App {
     }
 
     pub fn action_toggle_split_mode(&mut self) {
+        if self.section == ActiveSection::Discs && self.target_media == TargetMedia::UsbPendrive {
+            self.usb_layout = self.usb_layout.toggle();
+            if !self.tracks.is_empty() {
+                self.usb_plan = Some(plan_usb(&self.tracks, self.usb_capacity, self.usb_layout));
+            }
+            self.set_status(format!("USB layout: {}", self.usb_layout.label()), false);
+            return;
+        }
         self.prefs.split_mode = self.prefs.split_mode.toggle();
         let _ = self.prefs.save();
         if !self.tracks.is_empty() {
@@ -1467,6 +1551,32 @@ impl App {
         });
     }
 
+    pub fn action_export_usb(&mut self) {
+        let Some(ref plan) = self.usb_plan else {
+            self.set_status("Load audio tracks first in [1] Collection.", true);
+            return;
+        };
+        let Some(ref dest) = self.prefs.dest_path else {
+            self.set_status(
+                "Set destination USB folder first with [D] in [1] Collection.",
+                true,
+            );
+            return;
+        };
+        match export_usb(plan, dest) {
+            Ok(res) => self.set_status(
+                format!(
+                    "Exported {} track(s) ({:.1} MB) to USB folder {}",
+                    res.copied_files,
+                    res.total_bytes as f64 / (1024.0 * 1024.0),
+                    res.dest_dir.display()
+                ),
+                false,
+            ),
+            Err(e) => self.set_status(format!("USB export failed: {e}"), true),
+        }
+    }
+
     pub fn action_open_download(&mut self) {
         self.section = ActiveSection::Download;
         if self.download.url.is_empty() && self.download.probe.is_none() {
@@ -1486,11 +1596,16 @@ impl App {
             }
         };
         let cookies = self.prefs.download_cookies_browser.clone();
+        let dest_dir = self.download.dest_dir.clone();
         let bg_tx = self.bg_tx.clone();
         tokio::spawn(async move {
             let res = dl
                 .probe(&url, cookies.as_deref())
                 .await
+                .map(|mut p| {
+                    mark_downloaded_items(&mut p, &dest_dir);
+                    p
+                })
                 .map_err(|e| e.to_string());
             let _ = bg_tx.send(BgEvent::DownloadProbeFinished(res));
         });

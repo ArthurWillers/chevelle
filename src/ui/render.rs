@@ -8,7 +8,9 @@ use ratatui_image::StatefulImage;
 use crate::core::burner::BurnPhase;
 use crate::core::downloader::ItemDownloadStatus;
 use crate::core::splitter::format_mm_ss;
-use crate::ui::app::{ActiveSection, App, DiscBurnState, FocusPane, Modal, SPEED_OPTIONS, on_off};
+use crate::ui::app::{
+    ActiveSection, App, DiscBurnState, FocusPane, Modal, SPEED_OPTIONS, TargetMedia, on_off,
+};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
@@ -179,10 +181,16 @@ fn draw_section_header(frame: &mut Frame, app: &App, area: Rect) {
             "2 · Etiquetar (CLI: chevelle identify / tag-apply)",
             "[1] Colecao  [3] Discos  [4] Baixar  [F] Settings  [T] Reload Theme",
         ),
-        ActiveSection::Discs => (
-            "3 · Discos (DAO Gapless)",
-            "[M] Mode  [C] Convert  [B] Burn (Dry-Run)  [E] Erase RW  [F] Settings",
-        ),
+        ActiveSection::Discs => match app.target_media {
+            TargetMedia::AudioCd => (
+                "3 · Discos · Alvo: CD (~80 min)",
+                "[G] Pendrive (USB)  [M] Mode  [C] Convert  [B] Burn  [E] Erase RW",
+            ),
+            TargetMedia::UsbPendrive => (
+                "3 · Discos · Alvo: Pendrive (USB)",
+                "[G] Audio CD  [K] Capacidade  [M] Layout  [X] Exportar para Pendrive",
+            ),
+        },
         ActiveSection::Download => (
             "4 · Baixar (yt-dlp)",
             "[U] URL  [Enter/P] Carregar playlist  [Space] Marcar  [A] Todas/Nenhuma  [D] Baixar",
@@ -494,7 +502,80 @@ fn draw_tagging_view(frame: &mut Frame, app: &mut App, area: Rect) {
 
 fn draw_discs_view(frame: &mut Frame, app: &mut App, area: Rect) {
     app.preview_rect = area;
-    draw_disc_preview(frame, app, area);
+    match app.target_media {
+        TargetMedia::AudioCd => draw_disc_preview(frame, app, area),
+        TargetMedia::UsbPendrive => draw_usb_preview(frame, app, area),
+    }
+}
+
+fn draw_usb_preview(frame: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let mut lines: Vec<Line> = Vec::new();
+
+    let dest_str = app
+        .prefs
+        .dest_path
+        .as_ref()
+        .map(|p| p.display().to_string())
+        .unwrap_or_else(|| "(defina a pasta do pendrive com [D] na aba 1)".to_string());
+
+    if let Some(ref plan) = app.usb_plan {
+        let cap_status = if plan.fits { "[CABE]" } else { "[EXCEDE]" };
+        let cap_color = if plan.fits { t.ok } else { t.err };
+        lines.push(Line::from(vec![
+            Span::styled(" Capacidade [K]: ", Style::default().fg(t.muted)),
+            Span::styled(
+                plan.capacity.label(),
+                Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled("  |  Layout [M]: ", Style::default().fg(t.muted)),
+            Span::styled(plan.layout.label(), Style::default().fg(t.fg)),
+            Span::styled(
+                format!("  |  Total: {:.1} MB ", plan.total_mb),
+                Style::default().fg(t.fg),
+            ),
+            Span::styled(
+                cap_status,
+                Style::default().fg(cap_color).add_modifier(Modifier::BOLD),
+            ),
+        ]));
+        lines.push(Line::from(vec![
+            Span::styled(" Destino Pendrive: ", Style::default().fg(t.muted)),
+            Span::styled(dest_str, Style::default().fg(t.accent)),
+        ]));
+        lines.push(Line::from(""));
+
+        for (i, entry) in plan.entries.iter().enumerate() {
+            let mb = entry.size_bytes as f64 / (1024.0 * 1024.0);
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {:>3}. ", i + 1), Style::default().fg(t.muted)),
+                Span::styled(
+                    format!("{:<56} ", truncate(&entry.relative_dest, 56)),
+                    Style::default().fg(t.fg),
+                ),
+                Span::styled(format!("{mb:>5.1} MB"), Style::default().fg(t.muted)),
+            ]));
+        }
+    } else {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "  Selecione uma pasta com audio em [1] Colecao para organizar no Pendrive (USB).",
+            Style::default().fg(t.muted),
+        )));
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((app.preview_scroll as u16, 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.accent))
+                    .title(" Organizacao para Pendrive (USB / FAT32) — [X] Exportar ")
+                    .style(Style::default().bg(t.surface)),
+            ),
+        area,
+    );
 }
 
 fn draw_disc_preview(frame: &mut Frame, app: &App, area: Rect) {
@@ -645,7 +726,7 @@ fn draw_download_view(frame: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(Span::styled(
             format!(
-                " Destino: {}  |  [F] Formato: {}  |  [X] Qualidade: {}  |  [S] Pular existentes: [{}]",
+                " Destino: {}  |  [F] Formato: {}  |  [X] Qualidade: {}  |  [S] Rebaixar mesmo assim: [{}]",
                 dl.dest_dir.display(),
                 dl.format.as_str(),
                 if dl.format.is_lossy() {
@@ -653,7 +734,7 @@ fn draw_download_view(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     "lossless"
                 },
-                on_off(dl.skip_existing)
+                on_off(!dl.skip_existing)
             ),
             Style::default().fg(t.muted),
         )),
@@ -756,7 +837,12 @@ fn draw_download_view(frame: &mut Frame, app: &App, area: Rect) {
                                 ("[██████████]".to_string(), "Concluida".to_string(), t.ok)
                             }
                             ItemDownloadStatus::Skipped => {
-                                ("[██████████]".to_string(), "Pulada".to_string(), t.warn)
+                                let lbl = if it.already_downloaded && !dl.downloading {
+                                    "Ja baixada"
+                                } else {
+                                    "Pulada"
+                                };
+                                ("[██████████]".to_string(), lbl.to_string(), t.warn)
                             }
                             ItemDownloadStatus::Error => (bar, "Erro".to_string(), t.err),
                         }
