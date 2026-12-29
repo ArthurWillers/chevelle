@@ -1,0 +1,1685 @@
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
+use ratatui::layout::Rect;
+use tokio::sync::{mpsc, watch};
+
+use crate::cli::Cli;
+use crate::core::burner::{BurnOptions, BurnPhase, BurnStatus, Burner, DriveInfo, disc_wav_paths};
+use crate::core::converter::{ConversionStatus, Converter};
+use crate::core::preferences::Preferences;
+use crate::core::splitter::{Disc, Splitter, Track, find_audio_files};
+
+pub const SPEED_OPTIONS: &[u32] = &[1, 2, 4, 8, 12, 16, 24, 32, 48];
+
+/// Active focus pane on the main dashboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FocusPane {
+    Browser,
+    DiscPreview,
+}
+
+/// Entry displayed in the left-hand directory browser.
+#[derive(Debug, Clone)]
+pub struct BrowserEntry {
+    pub name: String,
+    pub path: PathBuf,
+    pub is_dir: bool,
+    pub is_parent: bool,
+}
+
+/// Clickable button identifier for mouse support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum ActionButton {
+    Source,
+    Dest,
+    NewFolder,
+    Mode,
+    Convert,
+    Burn,
+    Erase,
+    Settings,
+    Refresh,
+    Quit,
+}
+
+/// Burn state for each disc in the current collection (enables resume on failure).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DiscBurnState {
+    Pending,
+    Burned,
+    Failed,
+}
+
+/// Target for a burn operation (single disc or multi-disc collection starting at a disc index).
+#[derive(Debug, Clone)]
+pub struct BurnPlan {
+    /// Indices into `app.discs` to burn in order.
+    pub disc_indices: Vec<usize>,
+    pub current_pos: usize,
+}
+
+impl BurnPlan {
+    pub fn current_disc_index(&self) -> Option<usize> {
+        self.disc_indices.get(self.current_pos).copied()
+    }
+}
+
+/// Active modal screen overlaid on the dashboard.
+#[derive(Debug, Clone)]
+pub enum Modal {
+    NewFolder {
+        parent_dir: PathBuf,
+        input: String,
+        error: Option<String>,
+    },
+    Settings {
+        selected_row: usize,
+        device_input: String,
+        editing_device: bool,
+        drive_idx: usize,
+        speed_idx: usize,
+        eject: bool,
+        normalize: bool,
+        cd_text: bool,
+        verify_after_burn: bool,
+    },
+    BurnSelect {
+        /// 0 = Burn All / Resume from failed, 1..=discs.len() = specific disc
+        selected: usize,
+    },
+    DryRunConfirm {
+        plan: BurnPlan,
+        scroll: usize,
+    },
+    Converting {
+        logs: Vec<String>,
+        current_track: usize,
+        total_tracks: usize,
+        status_text: String,
+        finished: bool,
+        failed: bool,
+        scroll: usize,
+    },
+    Burning {
+        title: String,
+        plan: Option<BurnPlan>,
+        phase: BurnPhase,
+        track: usize,
+        total_tracks: usize,
+        progress: f64,
+        status_text: String,
+        logs: Vec<String>,
+        finished: bool,
+        failed: bool,
+        waiting_next_disc: bool,
+        scroll: usize,
+    },
+}
+
+/// Messages sent from background Tokio tasks back to the TUI loop.
+pub enum BgEvent {
+    DrivesDetected(Vec<DriveInfo>),
+    ConversionUpdate(ConversionStatus),
+    ConversionFinished(Result<(), String>),
+    BurnUpdate(BurnStatus),
+    BurnFinished {
+        disc_id: Option<usize>,
+        result: Result<(), String>,
+    },
+    EraseUpdate(BurnStatus),
+    EraseFinished(Result<(), String>),
+}
+
+/// Main TUI application state.
+pub struct App {
+    pub should_quit: bool,
+    pub focus: FocusPane,
+    pub prefs: Preferences,
+    pub splitter: Splitter,
+
+    // Directory browser state
+    pub current_dir: PathBuf,
+    pub entries: Vec<BrowserEntry>,
+    pub browser_selected: usize,
+    pub browser_scroll: usize,
+
+    // Loaded tracks and split plan
+    pub tracks: Vec<Track>,
+    pub discs: Vec<Disc>,
+    pub preview_scroll: usize,
+    pub disc_states: HashMap<usize, DiscBurnState>,
+    pub failed_disc_id: Option<usize>,
+
+    // Detected optical drives
+    pub detected_drives: Vec<DriveInfo>,
+
+    // Status message & severity label
+    pub status_message: String,
+    pub status_is_error: bool,
+
+    // Active modal
+    pub modal: Option<Modal>,
+
+    // Background worker channels
+    bg_tx: mpsc::UnboundedSender<BgEvent>,
+    bg_rx: mpsc::UnboundedReceiver<BgEvent>,
+    active_cancel: Option<watch::Sender<bool>>,
+
+    // Recorded layout rects for mouse hit-testing
+    pub browser_rect: Rect,
+    pub preview_rect: Rect,
+    pub button_rects: Vec<(Rect, ActionButton)>,
+}
+
+impl App {
+    pub fn new(cli: Cli) -> Self {
+        let outcome = Preferences::load();
+        let mut prefs = outcome.preferences;
+
+        // Apply CLI overrides (without overwriting saved preferences until user saves).
+        if let Some(dev) = cli.device {
+            prefs.burn_device = dev;
+        }
+        if let Some(speed) = cli.speed.filter(|&s| s > 0) {
+            prefs.burn_speed = speed;
+        }
+        if cli.normalize {
+            prefs.normalize_audio = true;
+        }
+        if cli.verify {
+            prefs.verify_after_burn = true;
+        }
+        if cli.no_cd_text {
+            prefs.cd_text = false;
+        }
+
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("/"));
+
+        let initial_dir = cli
+            .dir
+            .clone()
+            .filter(|p| p.is_dir())
+            .or_else(|| prefs.source_path.clone().filter(|p| p.is_dir()))
+            .unwrap_or(home);
+
+        let (bg_tx, bg_rx) = mpsc::unbounded_channel();
+
+        let mut app = Self {
+            should_quit: false,
+            focus: FocusPane::Browser,
+            prefs,
+            splitter: Splitter::default(),
+            current_dir: initial_dir.clone(),
+            entries: Vec::new(),
+            browser_selected: 0,
+            browser_scroll: 0,
+            tracks: Vec::new(),
+            discs: Vec::new(),
+            preview_scroll: 0,
+            disc_states: HashMap::new(),
+            failed_disc_id: None,
+            detected_drives: Vec::new(),
+            status_message: outcome.warning.unwrap_or_else(|| {
+                if outcome.migrated_from_legacy {
+                    "Migrated legacy ~/.config/chevelle.json to XDG config.".to_string()
+                } else {
+                    "Ready — Select a source folder [S] and destination folder [D].".to_string()
+                }
+            }),
+            status_is_error: false,
+            modal: None,
+            bg_tx,
+            bg_rx,
+            active_cancel: None,
+            browser_rect: Rect::default(),
+            preview_rect: Rect::default(),
+            button_rects: Vec::new(),
+        };
+
+        app.reload_browser();
+
+        // Auto-load CLI dir if it contains audio files, otherwise load saved source_path.
+        if let Some(dir) = cli.dir.filter(|p| p.is_dir()) {
+            if find_audio_files(&dir)
+                .map(|v| !v.is_empty())
+                .unwrap_or(false)
+            {
+                app.set_source_dir(dir);
+            }
+        } else if let Some(src) = app.prefs.source_path.clone().filter(|p| p.is_dir()) {
+            app.load_source_folder(&src);
+        }
+
+        app
+    }
+
+    /// Spawn background detection of optical drives.
+    pub fn spawn_drive_detection(&self) {
+        let tx = self.bg_tx.clone();
+        let dev = self.prefs.burn_device.clone();
+        let speed = self.prefs.burn_speed;
+        tokio::spawn(async move {
+            let drives = match Burner::new(&dev, speed) {
+                Ok(burner) => burner.get_available_drives().await,
+                Err(_) => {
+                    // Fallback scan of /sys/class/block/sr* even if wodim isn't installed yet.
+                    let mut found = Vec::new();
+                    if let Ok(entries) = std::fs::read_dir("/sys/class/block") {
+                        for entry in entries.flatten() {
+                            let name = entry.file_name().to_string_lossy().into_owned();
+                            if name.starts_with("sr") {
+                                let dev_path = format!("/dev/{name}");
+                                if Path::new(&dev_path).exists() {
+                                    found.push(DriveInfo {
+                                        device: dev_path,
+                                        description: "Optical Drive".to_string(),
+                                    });
+                                }
+                            }
+                        }
+                    }
+                    found
+                }
+            };
+            let _ = tx.send(BgEvent::DrivesDetected(drives));
+        });
+    }
+
+    /// Drain pending background events from conversion/burn/drive detection tasks.
+    pub fn poll_background_events(&mut self) {
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::DrivesDetected(drives) => {
+                    if !drives.is_empty() {
+                        // If current device doesn't exist on disk, switch to first detected drive.
+                        if !Path::new(&self.prefs.burn_device).exists() {
+                            self.prefs.burn_device = drives[0].device.clone();
+                        }
+                        self.detected_drives = drives;
+                    }
+                }
+                BgEvent::ConversionUpdate(st) => {
+                    if let Some(Modal::Converting {
+                        logs,
+                        current_track,
+                        total_tracks,
+                        status_text,
+                        finished,
+                        failed,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        if st.completed {
+                            logs.push("[OK] All conversions complete!".to_string());
+                            *status_text = "Conversion complete!".to_string();
+                            *finished = true;
+                        } else if let Some(err) = st.error {
+                            logs.push(format!("[ERROR] {}: {}", st.filename, err));
+                            *failed = true;
+                        } else {
+                            *current_track += 1;
+                            logs.push(format!(
+                                "CD_{:02} [{}/{}] {}",
+                                st.disc_id, st.track_index, st.total_tracks, st.filename
+                            ));
+                            *status_text = format!(
+                                "Converting ({}/{}): {}",
+                                *current_track, *total_tracks, st.filename
+                            );
+                        }
+                    }
+                }
+                BgEvent::ConversionFinished(res) => {
+                    self.active_cancel = None;
+                    if let Some(Modal::Converting {
+                        logs,
+                        status_text,
+                        finished,
+                        failed,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        *finished = true;
+                        match res {
+                            Ok(()) => {
+                                *status_text =
+                                    "Conversion complete! Press Enter/Esc to close.".to_string();
+                                self.set_status("Conversion complete.", false);
+                            }
+                            Err(e) => {
+                                *failed = true;
+                                logs.push(format!("[ERROR] {e}"));
+                                *status_text = format!("Conversion stopped: {e}");
+                                self.set_status(format!("Conversion failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
+                BgEvent::BurnUpdate(st) | BgEvent::EraseUpdate(st) => {
+                    if let Some(Modal::Burning {
+                        phase,
+                        track,
+                        total_tracks,
+                        progress,
+                        status_text,
+                        logs,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        *phase = st.phase;
+                        if st.track > 0 {
+                            *track = st.track;
+                        }
+                        if st.total_tracks > 0 {
+                            *total_tracks = st.total_tracks;
+                        }
+                        if st.progress > 0.0 {
+                            *progress = st.progress;
+                        }
+                        if !st.message.is_empty() {
+                            logs.push(st.message.clone());
+                            *status_text = st.message;
+                        }
+                        if let Some(err) = st.error {
+                            logs.push(format!("[ERROR] {err}"));
+                            *status_text = format!("[ERROR] {err}");
+                        }
+                    }
+                }
+                BgEvent::BurnFinished { disc_id, result } => {
+                    self.active_cancel = None;
+                    match &result {
+                        Ok(()) => {
+                            if let Some(id) = disc_id {
+                                self.disc_states.insert(id, DiscBurnState::Burned);
+                                if self.failed_disc_id == Some(id) {
+                                    self.failed_disc_id = None;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            if let Some(id) = disc_id {
+                                self.disc_states.insert(id, DiscBurnState::Failed);
+                                self.failed_disc_id = Some(id);
+                            }
+                        }
+                    }
+
+                    if let Some(Modal::Burning {
+                        plan,
+                        phase,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        waiting_next_disc,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        match result {
+                            Ok(()) => {
+                                *phase = BurnPhase::Complete;
+                                *progress = 100.0;
+                                if let Some(p) = plan
+                                    && p.current_pos + 1 < p.disc_indices.len()
+                                {
+                                    p.current_pos += 1;
+                                    *waiting_next_disc = true;
+                                    let next_disc_id = self.discs[p.disc_indices[p.current_pos]].id;
+                                    logs.push(format!(
+                                        "[OK] Disc finished. Insert next blank disc for CD {next_disc_id} and press [Enter] to continue, or [Esc] to stop."
+                                    ));
+                                    *status_text = format!(
+                                        "Insert blank disc for CD {next_disc_id} -> [Enter] Continue | [Esc] Stop"
+                                    );
+                                } else {
+                                    *finished = true;
+                                    *status_text =
+                                        "Burn complete! Press Enter/Esc to close.".to_string();
+                                    self.set_status("Burn completed successfully!", false);
+                                }
+                            }
+                            Err(e) => {
+                                *phase = BurnPhase::Error;
+                                *finished = true;
+                                *failed = true;
+                                logs.push(format!("[ERROR] {e}"));
+                                if let Some(id) = disc_id {
+                                    logs.push(format!(
+                                        "[TIP] Collection state saved: you can resume from CD {id} via [B] Burn."
+                                    ));
+                                }
+                                *status_text = format!("Burn failed: {e}");
+                                self.set_status(format!("Burn failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
+                BgEvent::EraseFinished(result) => {
+                    self.active_cancel = None;
+                    if let Some(Modal::Burning {
+                        phase,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        ..
+                    }) = &mut self.modal
+                    {
+                        *finished = true;
+                        match result {
+                            Ok(()) => {
+                                *phase = BurnPhase::Complete;
+                                *progress = 100.0;
+                                *status_text =
+                                    "CD-RW erased! Press Enter/Esc to close.".to_string();
+                                self.set_status("CD-RW erased successfully.", false);
+                            }
+                            Err(e) => {
+                                *phase = BurnPhase::Error;
+                                *failed = true;
+                                logs.push(format!("[ERROR] {e}"));
+                                *status_text = format!("Erase failed: {e}");
+                                self.set_status(format!("Erase failed: {e}"), true);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn set_status(&mut self, msg: impl Into<String>, is_error: bool) {
+        self.status_message = msg.into();
+        self.status_is_error = is_error;
+    }
+
+    /// Reload directory entries for `self.current_dir` (hiding dotfiles).
+    pub fn reload_browser(&mut self) {
+        let mut entries = Vec::new();
+        if let Some(parent) = self.current_dir.parent() {
+            entries.push(BrowserEntry {
+                name: "..".to_string(),
+                path: parent.to_path_buf(),
+                is_dir: true,
+                is_parent: true,
+            });
+        }
+
+        if let Ok(read_dir) = std::fs::read_dir(&self.current_dir) {
+            let mut dirs = Vec::new();
+            let mut files = Vec::new();
+            for entry in read_dir.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with('.') {
+                    continue;
+                }
+                let path = entry.path();
+                let is_dir = path.is_dir();
+                let item = BrowserEntry {
+                    name,
+                    path,
+                    is_dir,
+                    is_parent: false,
+                };
+                if is_dir {
+                    dirs.push(item);
+                } else {
+                    files.push(item);
+                }
+            }
+            dirs.sort_by_key(|e| e.name.to_lowercase());
+            files.sort_by_key(|e| e.name.to_lowercase());
+            entries.extend(dirs);
+            entries.extend(files);
+        }
+
+        self.entries = entries;
+        if self.browser_selected >= self.entries.len() {
+            self.browser_selected = self.entries.len().saturating_sub(1);
+        }
+    }
+
+    fn selected_directory(&self) -> PathBuf {
+        if let Some(entry) = self.entries.get(self.browser_selected) {
+            if entry.is_parent {
+                return self.current_dir.clone();
+            }
+            if entry.is_dir {
+                return entry.path.clone();
+            }
+            if let Some(parent) = entry.path.parent() {
+                return parent.to_path_buf();
+            }
+        }
+        self.current_dir.clone()
+    }
+
+    pub fn set_source_dir(&mut self, dir: PathBuf) {
+        self.prefs.source_path = Some(dir.clone());
+        let _ = self.prefs.save();
+        self.load_source_folder(&dir);
+    }
+
+    pub fn load_source_folder(&mut self, path: &Path) {
+        match find_audio_files(path) {
+            Ok(files) if files.is_empty() => {
+                self.tracks.clear();
+                self.discs.clear();
+                self.disc_states.clear();
+                self.failed_disc_id = None;
+                self.set_status(
+                    format!(
+                        "No supported audio files (mp3/wav/flac/ogg/m4a) in {}",
+                        path.display()
+                    ),
+                    true,
+                );
+            }
+            Ok(files) => {
+                let loaded = self.splitter.load_tracks(&files);
+                if loaded.tracks.is_empty() {
+                    self.tracks.clear();
+                    self.discs.clear();
+                    self.set_status("Could not read metadata from any audio file.", true);
+                    return;
+                }
+                self.tracks = loaded.tracks;
+                let split = self.splitter.split(&self.tracks, self.prefs.split_mode);
+                self.discs = split.discs;
+                self.disc_states.clear();
+                self.failed_disc_id = None;
+                self.preview_scroll = 0;
+
+                let warn_note = if loaded.warnings.is_empty() && split.warnings.is_empty() {
+                    String::new()
+                } else {
+                    format!(
+                        " ({} warning(s))",
+                        loaded.warnings.len() + split.warnings.len()
+                    )
+                };
+                self.set_status(
+                    format!(
+                        "Loaded {} tracks -> {} disc(s) [{}]{}",
+                        self.tracks.len(),
+                        self.discs.len(),
+                        self.prefs.split_mode.label(),
+                        warn_note
+                    ),
+                    false,
+                );
+            }
+            Err(e) => {
+                self.set_status(format!("Error reading folder: {e}"), true);
+            }
+        }
+    }
+
+    pub fn has_ready_discs(&self) -> bool {
+        self.prefs.source_path.is_some() && !self.discs.is_empty() && self.prefs.dest_path.is_some()
+    }
+
+    pub fn disc_wavs_ready(&self, disc: &Disc) -> bool {
+        let Some(ref dest) = self.prefs.dest_path else {
+            return false;
+        };
+        let wavs = disc_wav_paths(disc, self.discs.len(), dest);
+        !wavs.is_empty() && wavs.iter().all(|p| p.exists())
+    }
+
+    pub fn disc_state(&self, disc_id: usize) -> DiscBurnState {
+        self.disc_states
+            .get(&disc_id)
+            .copied()
+            .unwrap_or(DiscBurnState::Pending)
+    }
+
+    /// Index in `self.discs` where collection burning should resume (first failed or first pending).
+    pub fn resume_start_index(&self) -> usize {
+        if let Some(failed_id) = self.failed_disc_id
+            && let Some(pos) = self.discs.iter().position(|d| d.id == failed_id)
+        {
+            return pos;
+        }
+        self.discs
+            .iter()
+            .position(|d| self.disc_state(d.id) != DiscBurnState::Burned)
+            .unwrap_or(0)
+    }
+
+    pub fn handle_key(&mut self, key: KeyEvent) {
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            self.cancel_active_worker();
+            self.should_quit = true;
+            return;
+        }
+
+        if self.modal.is_some() {
+            self.handle_modal_key(key);
+            return;
+        }
+
+        match key.code {
+            KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
+            KeyCode::Tab => {
+                self.focus = match self.focus {
+                    FocusPane::Browser => FocusPane::DiscPreview,
+                    FocusPane::DiscPreview => FocusPane::Browser,
+                };
+            }
+            KeyCode::Up | KeyCode::Char('k') => self.move_up(),
+            KeyCode::Down | KeyCode::Char('j') => self.move_down(),
+            KeyCode::Enter | KeyCode::Right | KeyCode::Char('l') => {
+                if self.focus == FocusPane::Browser {
+                    self.enter_selected_dir();
+                }
+            }
+            KeyCode::Backspace | KeyCode::Left | KeyCode::Char('h') => {
+                if self.focus == FocusPane::Browser {
+                    self.go_parent_dir();
+                }
+            }
+            KeyCode::Char('r') | KeyCode::Char('R') => self.action_refresh(),
+            KeyCode::Char('s') | KeyCode::Char('S') => self.action_set_source(),
+            KeyCode::Char('d') | KeyCode::Char('D') => self.action_set_dest(),
+            KeyCode::Char('n') | KeyCode::Char('N') => self.action_new_folder(),
+            KeyCode::Char('m') | KeyCode::Char('M') => self.action_toggle_split_mode(),
+            KeyCode::Char('c') | KeyCode::Char('C') => self.action_convert(),
+            KeyCode::Char('b') | KeyCode::Char('B') => self.action_open_burn_select(),
+            KeyCode::Char('e') | KeyCode::Char('E') => self.action_erase_disc(),
+            KeyCode::Char('f') | KeyCode::Char('F') => self.action_open_settings(),
+            _ => {}
+        }
+    }
+
+    pub fn handle_mouse(&mut self, mouse: MouseEvent) {
+        if self.modal.is_some() {
+            // Allow scrolling logs/confirmations with mouse wheel in modals.
+            match mouse.kind {
+                MouseEventKind::ScrollUp => self.modal_scroll_up(),
+                MouseEventKind::ScrollDown => self.modal_scroll_down(),
+                _ => {}
+            }
+            return;
+        }
+
+        let col = mouse.column;
+        let row = mouse.row;
+
+        match mouse.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                // Check action buttons
+                for (rect, btn) in self.button_rects.clone() {
+                    if contains(rect, col, row) {
+                        self.trigger_button(btn);
+                        return;
+                    }
+                }
+                // Check browser click
+                if contains(self.browser_rect, col, row) {
+                    self.focus = FocusPane::Browser;
+                    let inner_y = row.saturating_sub(self.browser_rect.y + 1) as usize;
+                    let idx = self.browser_scroll + inner_y;
+                    if idx < self.entries.len() {
+                        if self.browser_selected == idx {
+                            self.enter_selected_dir();
+                        } else {
+                            self.browser_selected = idx;
+                        }
+                    }
+                } else if contains(self.preview_rect, col, row) {
+                    self.focus = FocusPane::DiscPreview;
+                }
+            }
+            MouseEventKind::ScrollUp => {
+                if contains(self.browser_rect, col, row) {
+                    self.focus = FocusPane::Browser;
+                    self.move_up();
+                } else if contains(self.preview_rect, col, row) {
+                    self.focus = FocusPane::DiscPreview;
+                    self.preview_scroll = self.preview_scroll.saturating_sub(2);
+                }
+            }
+            MouseEventKind::ScrollDown => {
+                if contains(self.browser_rect, col, row) {
+                    self.focus = FocusPane::Browser;
+                    self.move_down();
+                } else if contains(self.preview_rect, col, row) {
+                    self.focus = FocusPane::DiscPreview;
+                    self.preview_scroll = self.preview_scroll.saturating_add(2);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn trigger_button(&mut self, btn: ActionButton) {
+        match btn {
+            ActionButton::Source => self.action_set_source(),
+            ActionButton::Dest => self.action_set_dest(),
+            ActionButton::NewFolder => self.action_new_folder(),
+            ActionButton::Mode => self.action_toggle_split_mode(),
+            ActionButton::Convert => self.action_convert(),
+            ActionButton::Burn => self.action_open_burn_select(),
+            ActionButton::Erase => self.action_erase_disc(),
+            ActionButton::Settings => self.action_open_settings(),
+            ActionButton::Refresh => self.action_refresh(),
+            ActionButton::Quit => self.should_quit = true,
+        }
+    }
+
+    fn move_up(&mut self) {
+        match self.focus {
+            FocusPane::Browser => {
+                self.browser_selected = self.browser_selected.saturating_sub(1);
+            }
+            FocusPane::DiscPreview => {
+                self.preview_scroll = self.preview_scroll.saturating_sub(1);
+            }
+        }
+    }
+
+    fn move_down(&mut self) {
+        match self.focus {
+            FocusPane::Browser => {
+                if !self.entries.is_empty() && self.browser_selected + 1 < self.entries.len() {
+                    self.browser_selected += 1;
+                }
+            }
+            FocusPane::DiscPreview => {
+                self.preview_scroll = self.preview_scroll.saturating_add(1);
+            }
+        }
+    }
+
+    fn enter_selected_dir(&mut self) {
+        if let Some(entry) = self.entries.get(self.browser_selected).cloned()
+            && entry.is_dir
+        {
+            self.current_dir = entry.path;
+            self.browser_selected = 0;
+            self.browser_scroll = 0;
+            self.reload_browser();
+        }
+    }
+
+    fn go_parent_dir(&mut self) {
+        if let Some(parent) = self.current_dir.parent().map(Path::to_path_buf) {
+            self.current_dir = parent;
+            self.browser_selected = 0;
+            self.browser_scroll = 0;
+            self.reload_browser();
+        }
+    }
+
+    pub fn action_refresh(&mut self) {
+        self.reload_browser();
+        self.spawn_drive_detection();
+        if let Some(src) = self.prefs.source_path.clone() {
+            self.load_source_folder(&src);
+        }
+        self.set_status("Directory tree and optical drives refreshed.", false);
+    }
+
+    pub fn action_set_source(&mut self) {
+        let dir = self.selected_directory();
+        self.set_source_dir(dir);
+    }
+
+    pub fn action_set_dest(&mut self) {
+        let dir = self.selected_directory();
+        self.prefs.dest_path = Some(dir.clone());
+        let _ = self.prefs.save();
+        self.set_status(format!("Destination set: {}", dir.display()), false);
+    }
+
+    pub fn action_new_folder(&mut self) {
+        let parent_dir = self.selected_directory();
+        self.modal = Some(Modal::NewFolder {
+            parent_dir,
+            input: String::new(),
+            error: None,
+        });
+    }
+
+    pub fn action_toggle_split_mode(&mut self) {
+        self.prefs.split_mode = self.prefs.split_mode.toggle();
+        let _ = self.prefs.save();
+        if !self.tracks.is_empty() {
+            let split = self.splitter.split(&self.tracks, self.prefs.split_mode);
+            self.discs = split.discs;
+            self.disc_states.clear();
+            self.failed_disc_id = None;
+            self.preview_scroll = 0;
+        }
+        self.set_status(
+            format!(
+                "Split mode: {} -> {} disc(s)",
+                self.prefs.split_mode.label(),
+                self.discs.len()
+            ),
+            false,
+        );
+    }
+
+    pub fn action_convert(&mut self) {
+        if !self.has_ready_discs() {
+            self.set_status("Set source (with audio files) and destination first.", true);
+            return;
+        }
+        let dest = self.prefs.dest_path.clone().unwrap();
+
+        if let Err(e) = Converter::check_disk_space(&dest, &self.discs) {
+            self.set_status(e.to_string(), true);
+            return;
+        }
+
+        let converter = match Converter::new() {
+            Ok(c) => c,
+            Err(e) => {
+                self.set_status(e.to_string().replace('\n', " "), true);
+                return;
+            }
+        };
+
+        let total_tracks: usize = self.discs.iter().map(|d| d.tracks.len()).sum();
+        let normalize = self.prefs.normalize_audio;
+        let discs = self.discs.clone();
+
+        self.modal = Some(Modal::Converting {
+            logs: vec![
+                format!("Starting conversion of {total_tracks} tracks..."),
+                format!("Output: {}", dest.display()),
+                format!("Normalization: {}", if normalize { "ON" } else { "OFF" }),
+            ],
+            current_track: 0,
+            total_tracks,
+            status_text: "Starting FFmpeg...".to_string(),
+            finished: false,
+            failed: false,
+            scroll: 0,
+        });
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancel = Some(cancel_tx);
+
+        let bg_tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let (st_tx, mut st_rx) = mpsc::unbounded_channel();
+            let fwd_tx = bg_tx.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(st) = st_rx.recv().await {
+                    let _ = fwd_tx.send(BgEvent::ConversionUpdate(st));
+                }
+            });
+
+            let res = converter
+                .convert_batch(&discs, &dest, normalize, cancel_rx, st_tx)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = forwarder.await;
+            let _ = bg_tx.send(BgEvent::ConversionFinished(res));
+        });
+    }
+
+    pub fn action_open_burn_select(&mut self) {
+        if !self.has_ready_discs() {
+            self.set_status("Set source and destination first.", true);
+            return;
+        }
+        if let Err(e) = Burner::new(&self.prefs.burn_device, self.prefs.burn_speed) {
+            self.set_status(e.to_string().replace('\n', " "), true);
+            return;
+        }
+
+        // Default selection: 0 (Burn All / Resume) if multiple discs, else disc 1.
+        let selected = if self.discs.len() > 1 { 0 } else { 1 };
+        self.modal = Some(Modal::BurnSelect { selected });
+    }
+
+    pub fn action_erase_disc(&mut self) {
+        let burner = match Burner::new(&self.prefs.burn_device, self.prefs.burn_speed) {
+            Ok(b) => b,
+            Err(e) => {
+                self.set_status(e.to_string().replace('\n', " "), true);
+                return;
+            }
+        };
+
+        self.modal = Some(Modal::Burning {
+            title: "ERASE CD-RW".to_string(),
+            plan: None,
+            phase: BurnPhase::Preparing,
+            track: 0,
+            total_tracks: 0,
+            progress: 0.0,
+            status_text: format!("Erasing CD-RW on {}...", self.prefs.burn_device),
+            logs: vec![format!(
+                "Starting fast blank on device {}...",
+                self.prefs.burn_device
+            )],
+            finished: false,
+            failed: false,
+            waiting_next_disc: false,
+            scroll: 0,
+        });
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancel = Some(cancel_tx);
+
+        let bg_tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let (st_tx, mut st_rx) = mpsc::unbounded_channel();
+            let fwd_tx = bg_tx.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(st) = st_rx.recv().await {
+                    let _ = fwd_tx.send(BgEvent::EraseUpdate(st));
+                }
+            });
+
+            let res = burner
+                .erase_disc(cancel_rx, st_tx)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = forwarder.await;
+            let _ = bg_tx.send(BgEvent::EraseFinished(res));
+        });
+    }
+
+    pub fn action_open_settings(&mut self) {
+        self.spawn_drive_detection();
+        let drive_idx = self
+            .detected_drives
+            .iter()
+            .position(|d| d.device == self.prefs.burn_device)
+            .unwrap_or(0);
+        let speed_idx = SPEED_OPTIONS
+            .iter()
+            .position(|&s| s == self.prefs.burn_speed)
+            .unwrap_or(2); // 4x
+
+        self.modal = Some(Modal::Settings {
+            selected_row: 0,
+            device_input: self.prefs.burn_device.clone(),
+            editing_device: false,
+            drive_idx,
+            speed_idx,
+            eject: self.prefs.burn_eject,
+            normalize: self.prefs.normalize_audio,
+            cd_text: self.prefs.cd_text,
+            verify_after_burn: self.prefs.verify_after_burn,
+        });
+    }
+
+    fn start_burn_from_plan(&mut self, plan: BurnPlan) {
+        let Some(disc_idx) = plan.current_disc_index() else {
+            return;
+        };
+        let disc = self.discs[disc_idx].clone();
+        let Some(dest) = self.prefs.dest_path.clone() else {
+            self.set_status("Destination folder not set.", true);
+            return;
+        };
+
+        let wav_files = disc_wav_paths(&disc, self.discs.len(), &dest);
+        let missing: usize = wav_files.iter().filter(|p| !p.exists()).count();
+        if missing > 0 {
+            self.modal = None;
+            self.set_status(
+                format!(
+                    "Missing {missing} WAV file(s) for CD {}. Convert first [C]!",
+                    disc.id
+                ),
+                true,
+            );
+            return;
+        }
+
+        let burner = match Burner::new(&self.prefs.burn_device, self.prefs.burn_speed) {
+            Ok(b) => b,
+            Err(e) => {
+                self.modal = None;
+                self.set_status(e.to_string().replace('\n', " "), true);
+                return;
+            }
+        };
+
+        let options = BurnOptions {
+            eject: self.prefs.burn_eject,
+            cd_text: self.prefs.cd_text,
+            verify_after_burn: self.prefs.verify_after_burn,
+            disc_title: disc.album_title().map(str::to_string),
+            disc_artist: disc.album_artist().map(str::to_string),
+        };
+
+        let title = format!(
+            "BURNING CD {} ({}/{})",
+            disc.id,
+            plan.current_pos + 1,
+            plan.disc_indices.len()
+        );
+
+        self.modal = Some(Modal::Burning {
+            title,
+            plan: Some(plan),
+            phase: BurnPhase::Preparing,
+            track: 0,
+            total_tracks: disc.tracks.len(),
+            progress: 0.0,
+            status_text: format!("Starting burn of CD {}...", disc.id),
+            logs: vec![
+                format!(
+                    "CD {} — {} tracks | Device: {} | Speed: {}x | DAO gapless",
+                    disc.id,
+                    disc.tracks.len(),
+                    self.prefs.burn_device,
+                    self.prefs.burn_speed
+                ),
+                format!(
+                    "Options: CD-Text={} | Verify={} | Eject={}",
+                    if options.cd_text { "ON" } else { "OFF" },
+                    if options.verify_after_burn {
+                        "ON"
+                    } else {
+                        "OFF"
+                    },
+                    if options.eject { "ON" } else { "OFF" }
+                ),
+            ],
+            finished: false,
+            failed: false,
+            waiting_next_disc: false,
+            scroll: 0,
+        });
+
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        self.active_cancel = Some(cancel_tx);
+
+        let bg_tx = self.bg_tx.clone();
+        let disc_id = disc.id;
+        let tracks = disc.tracks;
+        tokio::spawn(async move {
+            let (st_tx, mut st_rx) = mpsc::unbounded_channel();
+            let fwd_tx = bg_tx.clone();
+            let forwarder = tokio::spawn(async move {
+                while let Some(st) = st_rx.recv().await {
+                    let _ = fwd_tx.send(BgEvent::BurnUpdate(st));
+                }
+            });
+
+            let res = burner
+                .burn_disc(&wav_files, Some(&tracks), &options, cancel_rx, st_tx)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = forwarder.await;
+            let _ = bg_tx.send(BgEvent::BurnFinished {
+                disc_id: Some(disc_id),
+                result: res,
+            });
+        });
+    }
+
+    fn cancel_active_worker(&mut self) {
+        if let Some(tx) = self.active_cancel.take() {
+            let _ = tx.send(true);
+        }
+    }
+
+    fn modal_scroll_up(&mut self) {
+        match &mut self.modal {
+            Some(Modal::DryRunConfirm { scroll, .. })
+            | Some(Modal::Converting { scroll, .. })
+            | Some(Modal::Burning { scroll, .. }) => {
+                *scroll = scroll.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    fn modal_scroll_down(&mut self) {
+        match &mut self.modal {
+            Some(Modal::DryRunConfirm { scroll, .. })
+            | Some(Modal::Converting { scroll, .. })
+            | Some(Modal::Burning { scroll, .. }) => {
+                *scroll = scroll.saturating_add(1);
+            }
+            _ => {}
+        }
+    }
+
+    fn handle_modal_key(&mut self, key: KeyEvent) {
+        let Some(modal) = self.modal.take() else {
+            return;
+        };
+
+        match modal {
+            Modal::NewFolder {
+                parent_dir,
+                mut input,
+                mut error,
+            } => match key.code {
+                KeyCode::Esc => {}
+                KeyCode::Enter => {
+                    let name = input.trim();
+                    let invalid = ['/', '\\', ':', '*', '?', '"', '<', '>', '|'];
+                    if name.is_empty() {
+                        error = Some("Please enter a folder name.".to_string());
+                        self.modal = Some(Modal::NewFolder {
+                            parent_dir,
+                            input,
+                            error,
+                        });
+                    } else if name.chars().any(|c| invalid.contains(&c)) {
+                        error = Some("Invalid characters in folder name.".to_string());
+                        self.modal = Some(Modal::NewFolder {
+                            parent_dir,
+                            input,
+                            error,
+                        });
+                    } else {
+                        let new_path = parent_dir.join(name);
+                        match std::fs::create_dir_all(&new_path) {
+                            Ok(()) => {
+                                self.prefs.dest_path = Some(new_path.clone());
+                                let _ = self.prefs.save();
+                                self.reload_browser();
+                                self.set_status(
+                                    format!("Created destination folder: {}", new_path.display()),
+                                    false,
+                                );
+                            }
+                            Err(e) => {
+                                error = Some(format!("Error: {e}"));
+                                self.modal = Some(Modal::NewFolder {
+                                    parent_dir,
+                                    input,
+                                    error,
+                                });
+                            }
+                        }
+                    }
+                }
+                KeyCode::Backspace => {
+                    input.pop();
+                    self.modal = Some(Modal::NewFolder {
+                        parent_dir,
+                        input,
+                        error: None,
+                    });
+                }
+                KeyCode::Char(c) => {
+                    input.push(c);
+                    self.modal = Some(Modal::NewFolder {
+                        parent_dir,
+                        input,
+                        error: None,
+                    });
+                }
+                _ => {
+                    self.modal = Some(Modal::NewFolder {
+                        parent_dir,
+                        input,
+                        error,
+                    });
+                }
+            },
+
+            Modal::Settings {
+                mut selected_row,
+                mut device_input,
+                mut editing_device,
+                mut drive_idx,
+                mut speed_idx,
+                mut eject,
+                mut normalize,
+                mut cd_text,
+                mut verify_after_burn,
+            } => {
+                if editing_device {
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Enter => editing_device = false,
+                        KeyCode::Backspace => {
+                            device_input.pop();
+                        }
+                        KeyCode::Char(c) => device_input.push(c),
+                        _ => {}
+                    }
+                    self.modal = Some(Modal::Settings {
+                        selected_row,
+                        device_input,
+                        editing_device,
+                        drive_idx,
+                        speed_idx,
+                        eject,
+                        normalize,
+                        cd_text,
+                        verify_after_burn,
+                    });
+                    return;
+                }
+
+                // Rows: 0=Drive, 1=Speed, 2=Eject, 3=Normalize, 4=CD-Text, 5=Verify, 6=Save
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected_row = selected_row.saturating_sub(1);
+                        self.modal = Some(Modal::Settings {
+                            selected_row,
+                            device_input,
+                            editing_device,
+                            drive_idx,
+                            speed_idx,
+                            eject,
+                            normalize,
+                            cd_text,
+                            verify_after_burn,
+                        });
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        selected_row = (selected_row + 1).min(6);
+                        self.modal = Some(Modal::Settings {
+                            selected_row,
+                            device_input,
+                            editing_device,
+                            drive_idx,
+                            speed_idx,
+                            eject,
+                            normalize,
+                            cd_text,
+                            verify_after_burn,
+                        });
+                    }
+                    KeyCode::Left | KeyCode::Char('h') => {
+                        match selected_row {
+                            0 if !self.detected_drives.is_empty() => {
+                                drive_idx = if drive_idx == 0 {
+                                    self.detected_drives.len() - 1
+                                } else {
+                                    drive_idx - 1
+                                };
+                                device_input = self.detected_drives[drive_idx].device.clone();
+                            }
+                            1 => {
+                                speed_idx = speed_idx.saturating_sub(1);
+                            }
+                            2 => eject = !eject,
+                            3 => normalize = !normalize,
+                            4 => cd_text = !cd_text,
+                            5 => verify_after_burn = !verify_after_burn,
+                            _ => {}
+                        }
+                        self.modal = Some(Modal::Settings {
+                            selected_row,
+                            device_input,
+                            editing_device,
+                            drive_idx,
+                            speed_idx,
+                            eject,
+                            normalize,
+                            cd_text,
+                            verify_after_burn,
+                        });
+                    }
+                    KeyCode::Right | KeyCode::Char('l') | KeyCode::Char(' ') => {
+                        match selected_row {
+                            0 if !self.detected_drives.is_empty() => {
+                                drive_idx = (drive_idx + 1) % self.detected_drives.len();
+                                device_input = self.detected_drives[drive_idx].device.clone();
+                            }
+                            1 => {
+                                speed_idx = (speed_idx + 1).min(SPEED_OPTIONS.len() - 1);
+                            }
+                            2 => eject = !eject,
+                            3 => normalize = !normalize,
+                            4 => cd_text = !cd_text,
+                            5 => verify_after_burn = !verify_after_burn,
+                            _ => {}
+                        }
+                        self.modal = Some(Modal::Settings {
+                            selected_row,
+                            device_input,
+                            editing_device,
+                            drive_idx,
+                            speed_idx,
+                            eject,
+                            normalize,
+                            cd_text,
+                            verify_after_burn,
+                        });
+                    }
+                    KeyCode::Char('e') if selected_row == 0 => {
+                        editing_device = true;
+                        self.modal = Some(Modal::Settings {
+                            selected_row,
+                            device_input,
+                            editing_device,
+                            drive_idx,
+                            speed_idx,
+                            eject,
+                            normalize,
+                            cd_text,
+                            verify_after_burn,
+                        });
+                    }
+                    KeyCode::Enter => {
+                        if selected_row == 0 {
+                            editing_device = true;
+                            self.modal = Some(Modal::Settings {
+                                selected_row,
+                                device_input,
+                                editing_device,
+                                drive_idx,
+                                speed_idx,
+                                eject,
+                                normalize,
+                                cd_text,
+                                verify_after_burn,
+                            });
+                        } else if selected_row == 6 {
+                            let dev = device_input.trim();
+                            if !dev.is_empty() {
+                                self.prefs.burn_device = dev.to_string();
+                            }
+                            self.prefs.burn_speed = SPEED_OPTIONS[speed_idx];
+                            self.prefs.burn_eject = eject;
+                            self.prefs.normalize_audio = normalize;
+                            self.prefs.cd_text = cd_text;
+                            self.prefs.verify_after_burn = verify_after_burn;
+                            match self.prefs.save() {
+                                Ok(()) => self.set_status(
+                                    format!(
+                                        "Settings saved: {} @ {}x | Norm:{} | CD-Text:{} | Verify:{}",
+                                        self.prefs.burn_device,
+                                        self.prefs.burn_speed,
+                                        on_off(normalize),
+                                        on_off(cd_text),
+                                        on_off(verify_after_burn)
+                                    ),
+                                    false,
+                                ),
+                                Err(e) => self.set_status(format!("Failed to save config: {e}"), true),
+                            }
+                        } else {
+                            // Toggle boolean or advance
+                            match selected_row {
+                                2 => eject = !eject,
+                                3 => normalize = !normalize,
+                                4 => cd_text = !cd_text,
+                                5 => verify_after_burn = !verify_after_burn,
+                                _ => {}
+                            }
+                            self.modal = Some(Modal::Settings {
+                                selected_row,
+                                device_input,
+                                editing_device,
+                                drive_idx,
+                                speed_idx,
+                                eject,
+                                normalize,
+                                cd_text,
+                                verify_after_burn,
+                            });
+                        }
+                    }
+                    KeyCode::Char('s') | KeyCode::Char('S') => {
+                        let dev = device_input.trim();
+                        if !dev.is_empty() {
+                            self.prefs.burn_device = dev.to_string();
+                        }
+                        self.prefs.burn_speed = SPEED_OPTIONS[speed_idx];
+                        self.prefs.burn_eject = eject;
+                        self.prefs.normalize_audio = normalize;
+                        self.prefs.cd_text = cd_text;
+                        self.prefs.verify_after_burn = verify_after_burn;
+                        let _ = self.prefs.save();
+                        self.set_status("Settings saved.", false);
+                    }
+                    _ => {
+                        self.modal = Some(Modal::Settings {
+                            selected_row,
+                            device_input,
+                            editing_device,
+                            drive_idx,
+                            speed_idx,
+                            eject,
+                            normalize,
+                            cd_text,
+                            verify_after_burn,
+                        });
+                    }
+                }
+            }
+
+            Modal::BurnSelect { mut selected } => {
+                let max_idx = self.discs.len(); // 0 = Burn All/Resume, 1..=len = individual
+                match key.code {
+                    KeyCode::Esc => {}
+                    KeyCode::Up | KeyCode::Char('k') => {
+                        selected = selected.saturating_sub(1);
+                        self.modal = Some(Modal::BurnSelect { selected });
+                    }
+                    KeyCode::Down | KeyCode::Char('j') => {
+                        selected = (selected + 1).min(max_idx);
+                        self.modal = Some(Modal::BurnSelect { selected });
+                    }
+                    KeyCode::Enter => {
+                        let disc_indices: Vec<usize> = if selected == 0 {
+                            let start = self.resume_start_index();
+                            (start..self.discs.len()).collect()
+                        } else {
+                            vec![selected - 1]
+                        };
+                        self.modal = Some(Modal::DryRunConfirm {
+                            plan: BurnPlan {
+                                disc_indices,
+                                current_pos: 0,
+                            },
+                            scroll: 0,
+                        });
+                    }
+                    _ => {
+                        self.modal = Some(Modal::BurnSelect { selected });
+                    }
+                }
+            }
+
+            Modal::DryRunConfirm { plan, mut scroll } => match key.code {
+                KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                    self.set_status("Burn cancelled at dry-run confirmation.", false);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::DryRunConfirm { plan, scroll });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.modal = Some(Modal::DryRunConfirm { plan, scroll });
+                }
+                KeyCode::Char('y') | KeyCode::Char('Y') => {
+                    self.start_burn_from_plan(plan);
+                }
+                _ => {
+                    self.modal = Some(Modal::DryRunConfirm { plan, scroll });
+                }
+            },
+
+            Modal::Converting {
+                logs,
+                current_track,
+                total_tracks,
+                status_text,
+                finished,
+                failed,
+                mut scroll,
+            } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::Converting {
+                        logs,
+                        current_track,
+                        total_tracks,
+                        status_text,
+                        finished,
+                        failed,
+                        scroll,
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.modal = Some(Modal::Converting {
+                        logs,
+                        current_track,
+                        total_tracks,
+                        status_text,
+                        finished,
+                        failed,
+                        scroll,
+                    });
+                }
+                KeyCode::Esc | KeyCode::Enter if finished => {}
+                KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Esc if !finished => {
+                    self.cancel_active_worker();
+                    self.modal = Some(Modal::Converting {
+                        logs,
+                        current_track,
+                        total_tracks,
+                        status_text: "Cancelling conversion...".to_string(),
+                        finished,
+                        failed,
+                        scroll,
+                    });
+                }
+                _ => {
+                    self.modal = Some(Modal::Converting {
+                        logs,
+                        current_track,
+                        total_tracks,
+                        status_text,
+                        finished,
+                        failed,
+                        scroll,
+                    });
+                }
+            },
+
+            Modal::Burning {
+                title,
+                plan,
+                phase,
+                track,
+                total_tracks,
+                progress,
+                status_text,
+                logs,
+                finished,
+                failed,
+                waiting_next_disc,
+                mut scroll,
+            } => match key.code {
+                KeyCode::Up | KeyCode::Char('k') => {
+                    scroll = scroll.saturating_sub(1);
+                    self.modal = Some(Modal::Burning {
+                        title,
+                        plan,
+                        phase,
+                        track,
+                        total_tracks,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        waiting_next_disc,
+                        scroll,
+                    });
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    scroll = scroll.saturating_add(1);
+                    self.modal = Some(Modal::Burning {
+                        title,
+                        plan,
+                        phase,
+                        track,
+                        total_tracks,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        waiting_next_disc,
+                        scroll,
+                    });
+                }
+                KeyCode::Enter if waiting_next_disc => {
+                    if let Some(next_plan) = plan {
+                        self.start_burn_from_plan(next_plan);
+                    }
+                }
+                KeyCode::Esc if waiting_next_disc => {
+                    self.set_status(
+                        "Multi-disc burn paused. You can resume later via [B].",
+                        false,
+                    );
+                }
+                KeyCode::Esc | KeyCode::Enter if finished => {}
+                KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Esc
+                    if !finished && !waiting_next_disc =>
+                {
+                    self.cancel_active_worker();
+                    self.modal = Some(Modal::Burning {
+                        title,
+                        plan,
+                        phase,
+                        track,
+                        total_tracks,
+                        progress,
+                        status_text: "Cancelling wodim...".to_string(),
+                        logs,
+                        finished,
+                        failed,
+                        waiting_next_disc,
+                        scroll,
+                    });
+                }
+                _ => {
+                    self.modal = Some(Modal::Burning {
+                        title,
+                        plan,
+                        phase,
+                        track,
+                        total_tracks,
+                        progress,
+                        status_text,
+                        logs,
+                        finished,
+                        failed,
+                        waiting_next_disc,
+                        scroll,
+                    });
+                }
+            },
+        }
+    }
+
+    pub fn burned_disc_ids(&self) -> HashSet<usize> {
+        self.disc_states
+            .iter()
+            .filter_map(|(&id, &st)| (st == DiscBurnState::Burned).then_some(id))
+            .collect()
+    }
+}
+
+fn contains(rect: Rect, col: u16, row: u16) -> bool {
+    col >= rect.x && col < rect.x + rect.width && row >= rect.y && row < rect.y + rect.height
+}
+
+pub fn on_off(val: bool) -> &'static str {
+    if val { "ON" } else { "OFF" }
+}
