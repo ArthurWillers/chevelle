@@ -83,12 +83,20 @@ impl ReleaseCandidate {
     }
 }
 
-/// Scored candidate with explanation reasons.
+/// Scored candidate with explanation reasons and UI-ready metadata summary.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScoredCandidate {
     pub candidate: ReleaseCandidate,
     pub score: i32,
     pub reasons: Vec<String>,
+    #[serde(default)]
+    pub track_count: usize,
+    #[serde(default)]
+    pub cover_url: String,
+    #[serde(default)]
+    pub musicbrainz_url: String,
+    #[serde(default)]
+    pub sample_tracks: Vec<String>,
 }
 
 /// Result of canonical album selection ("canonical or nothing").
@@ -242,7 +250,23 @@ pub fn score_candidate(
         reasons.push("-25 text fallback (lower confidence)".into());
     }
 
+    let cover_url = format!(
+        "https://coverartarchive.org/release/{}/front-500",
+        candidate.release_mbid
+    );
+    let musicbrainz_url = format!("https://musicbrainz.org/release/{}", candidate.release_mbid);
+    let sample_tracks = candidate
+        .tracks
+        .iter()
+        .take(8)
+        .map(|t| format!("{:02}. {}", t.track_number, t.title))
+        .collect();
+
     ScoredCandidate {
+        track_count: candidate.tracks.len(),
+        cover_url,
+        musicbrainz_url,
+        sample_tracks,
         candidate: candidate.clone(),
         score,
         reasons,
@@ -376,6 +400,8 @@ pub struct AlbumTagPlan {
     pub unmatched_files: Vec<PathBuf>,
     pub missing_tracks: Vec<MissingTrack>,
     pub cover_art_url: Option<String>,
+    #[serde(default)]
+    pub musicbrainz_url: String,
 }
 
 /// Unify local files against one chosen canonical release.
@@ -459,6 +485,7 @@ pub fn unify_album(
         unmatched_files,
         missing_tracks,
         cover_art_url,
+        musicbrainz_url: format!("https://musicbrainz.org/release/{}", release.release_mbid),
     }
 }
 

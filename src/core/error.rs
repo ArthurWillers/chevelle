@@ -73,7 +73,7 @@ pub enum ChevelleError {
     #[error("Operation cancelled by user.")]
     Cancelled,
 
-    #[error("Invalid argument: {0}")]
+    #[error("{0}")]
     InvalidArgument(String),
 
     #[error("{tool} failed (exit code {code:?}): {message}")]

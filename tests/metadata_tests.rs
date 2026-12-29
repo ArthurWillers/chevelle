@@ -106,6 +106,19 @@ fn test_canonical_prefers_official_album_over_compilation_and_youtube() {
     match decision {
         CanonicalDecision::Selected { chosen, .. } => {
             assert_eq!(chosen.candidate.release_mbid, "rel-official-1973");
+            assert_eq!(chosen.track_count, 3);
+            assert_eq!(
+                chosen.cover_url,
+                "https://coverartarchive.org/release/rel-official-1973/front-500"
+            );
+            assert_eq!(
+                chosen.musicbrainz_url,
+                "https://musicbrainz.org/release/rel-official-1973"
+            );
+            assert_eq!(
+                chosen.sample_tracks,
+                vec!["01. Speak to Me", "02. Breathe", "03. Time"]
+            );
         }
         other => panic!("Expected Selected official album, got {other:?}"),
     }
@@ -389,6 +402,7 @@ fn test_acoustid_http_400_invalid_api_key_is_not_cached_and_returns_clear_error(
     let err = parse_acoustid_response(400, error_body)
         .expect_err("HTTP 400 invalid API key must return Err");
     let msg = err.to_string();
+    assert!(!msg.starts_with("Invalid argument:"));
     assert!(msg.contains("invalid"));
     assert!(msg.contains("https://acoustid.org/new-application"));
     assert!(msg.contains("Settings"));
