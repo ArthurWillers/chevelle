@@ -1,5 +1,6 @@
 # Rust / Cargo
 /target/
+/app/build/
 **/*.rs.bk
 *.pdb
 
