@@ -19,6 +19,8 @@ pub struct Preferences {
     pub split_mode: SplitMode,
     pub source_path: Option<PathBuf>,
     pub dest_path: Option<PathBuf>,
+    /// Optional local AcoustID API key (never committed to repo).
+    pub acoustid_api_key: Option<String>,
 }
 
 impl Default for Preferences {
@@ -33,6 +35,7 @@ impl Default for Preferences {
             split_mode: SplitMode::Sequential,
             source_path: None,
             dest_path: None,
+            acoustid_api_key: None,
         }
     }
 }

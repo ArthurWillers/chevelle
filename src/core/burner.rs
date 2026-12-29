@@ -59,7 +59,7 @@ impl BurnStatus {
 }
 
 /// Detected optical drive info.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DriveInfo {
     pub device: String,
     pub description: String,
@@ -380,13 +380,29 @@ impl Burner {
             return Err(err);
         }
 
+        if *cancel_rx.borrow() {
+            let _ = tx.send(BurnStatus::error("Burning cancelled by user"));
+            return Err(ChevelleError::Cancelled);
+        }
+
         let _ = tx.send(BurnStatus::preparing(format!(
             "Preparing to burn {} tracks...",
             wav_files.len()
         )));
         let _ = tx.send(BurnStatus::preparing("Checking drive status..."));
 
-        let disc_status = self.check_disc_status().await;
+        let disc_status = tokio::select! {
+            st = self.check_disc_status() => st,
+            _ = wait_for_cancel(&mut cancel_rx) => {
+                let _ = tx.send(BurnStatus::error("Burning cancelled by user"));
+                return Err(ChevelleError::Cancelled);
+            }
+        };
+
+        if *cancel_rx.borrow() {
+            let _ = tx.send(BurnStatus::error("Burning cancelled by user"));
+            return Err(ChevelleError::Cancelled);
+        }
         if let Some(ref err_msg) = disc_status.error {
             let err = ChevelleError::ProcessFailed {
                 tool: "wodim".to_string(),
