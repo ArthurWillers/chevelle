@@ -84,10 +84,20 @@ impl MetadataCache {
     }
 
     pub fn get(&self, namespace: &str, key: &str) -> Option<String> {
-        std::fs::read_to_string(self.key_path(namespace, key)).ok()
+        let path = self.key_path(namespace, key);
+        let body = std::fs::read_to_string(&path).ok()?;
+        if is_error_payload(&body) {
+            // Invalidate poisoned error responses cached by older versions.
+            let _ = std::fs::remove_file(&path);
+            return None;
+        }
+        Some(body)
     }
 
     pub fn put(&self, namespace: &str, key: &str, body: &str) {
+        if is_error_payload(body) {
+            return;
+        }
         if std::fs::create_dir_all(&self.dir).is_ok() {
             let _ = std::fs::write(self.key_path(namespace, key), body);
         }
@@ -150,32 +160,37 @@ impl OnlineMetadataClient {
         };
 
         let cache_key = format!("{}:{}", fp.duration.round() as u64, fp.fingerprint);
-        let body = if let Some(cached) = self.cache.get("acoustid", &cache_key) {
-            cached
-        } else {
-            let resp = self
-                .http
-                .get("https://api.acoustid.org/v2/lookup")
-                .query(&[
-                    ("client", api_key.as_str()),
-                    ("meta", "recordings"),
-                    ("duration", &format!("{}", fp.duration.round() as u64)),
-                    ("fingerprint", fp.fingerprint.as_str()),
-                ])
-                .send()
-                .await
-                .map_err(|e| {
-                    ChevelleError::InvalidArgument(format!("AcoustID request failed: {e}"))
-                })?;
+        if let Some(cached) = self.cache.get("acoustid", &cache_key) {
+            return parse_acoustid_response(200, &cached);
+        }
 
-            let text = resp.text().await.map_err(|e| {
-                ChevelleError::InvalidArgument(format!("AcoustID read failed: {e}"))
+        let resp = self
+            .http
+            .get("https://api.acoustid.org/v2/lookup")
+            .query(&[
+                ("client", api_key.as_str()),
+                ("meta", "recordings"),
+                ("duration", &format!("{}", fp.duration.round() as u64)),
+                ("fingerprint", fp.fingerprint.as_str()),
+            ])
+            .send()
+            .await
+            .map_err(|e| {
+                // Never include the request URL so the AcoustID API key cannot leak into logs/errors.
+                ChevelleError::InvalidArgument(format!(
+                    "AcoustID request failed: {}",
+                    e.without_url()
+                ))
             })?;
-            self.cache.put("acoustid", &cache_key, &text);
-            text
-        };
 
-        Ok(parse_acoustid_recordings(&body))
+        let status = resp.status();
+        let text = resp.text().await.map_err(|e| {
+            ChevelleError::InvalidArgument(format!("AcoustID read failed: {}", e.without_url()))
+        })?;
+
+        let recordings = parse_acoustid_response(status.as_u16(), &text)?;
+        self.cache.put("acoustid", &cache_key, &text);
+        Ok(recordings)
     }
 
     /// Fetch MusicBrainz release candidates for a recording MBID.
@@ -195,9 +210,11 @@ impl OnlineMetadataClient {
             let resp = self.http.get(&url).send().await.map_err(|e| {
                 ChevelleError::InvalidArgument(format!("MusicBrainz request failed: {e}"))
             })?;
+            let status = resp.status();
             let text = resp.text().await.map_err(|e| {
                 ChevelleError::InvalidArgument(format!("MusicBrainz read failed: {e}"))
             })?;
+            validate_mb_response(status.as_u16(), &text)?;
             self.cache.put("mb-recording", recording_mbid, &text);
             text
         };
@@ -244,9 +261,11 @@ impl OnlineMetadataClient {
                 .map_err(|e| {
                     ChevelleError::InvalidArgument(format!("MusicBrainz search failed: {e}"))
                 })?;
+            let status = resp.status();
             let text = resp.text().await.map_err(|e| {
                 ChevelleError::InvalidArgument(format!("MusicBrainz read failed: {e}"))
             })?;
+            validate_mb_response(status.as_u16(), &text)?;
             self.cache.put("mb-search", &query, &text);
             text
         };
@@ -271,12 +290,14 @@ impl OnlineMetadataClient {
             let resp = self.http.get(&url).send().await.map_err(|e| {
                 ChevelleError::InvalidArgument(format!("MusicBrainz release failed: {e}"))
             })?;
-            if !resp.status().is_success() {
+            let status = resp.status();
+            if status.as_u16() == 404 {
                 return Ok(None);
             }
             let text = resp.text().await.map_err(|e| {
                 ChevelleError::InvalidArgument(format!("MusicBrainz read failed: {e}"))
             })?;
+            validate_mb_response(status.as_u16(), &text)?;
             self.cache.put("mb-release", release_mbid, &text);
             text
         };
@@ -334,35 +355,39 @@ pub fn parse_filename_query(stem: &str) -> (Option<String>, String) {
     };
 
     let clean_part = |raw: &str| -> String {
-        let replaced = raw.replace('_', " ");
-        // Strip common YouTube/video suffixes (case-insensitive)
-        let noise = [
+        let replaced = raw.replace('_', " ").replace(['(', ')', '[', ']'], " ");
+        // Strip multi-word YouTube/video phrases first (case-insensitive)
+        let phrases = [
             "official music video",
+            "official lyric video",
             "official video",
             "official audio",
             "music video",
             "lyric video",
-            "lyrics",
-            "remastered",
-            "4k",
-            "hd",
-            "hq",
         ];
         let mut out = replaced;
-        for token in noise {
-            let lower = out.to_lowercase();
-            if let Some(pos) = lower.find(token) {
-                let mut rebuilt = String::new();
+        for phrase in phrases {
+            loop {
+                let lower = out.to_lowercase();
+                let Some(pos) = lower.find(phrase) else {
+                    break;
+                };
+                let mut rebuilt = String::with_capacity(out.len());
                 rebuilt.push_str(&out[..pos]);
-                rebuilt.push_str(&out[pos + token.len()..]);
+                rebuilt.push(' ');
+                rebuilt.push_str(&out[pos + phrase.len()..]);
                 out = rebuilt;
             }
         }
-        // Remove empty brackets/parens and trailing years left from "remastered 2020"
+        // Strip standalone noise tokens by word boundary so real words are never mangled
+        let noise_words = ["lyrics", "remastered", "remaster", "4k", "uhd", "hd", "hq"];
         let cleaned = out
-            .replace(['(', ')', '[', ']'], " ")
             .split_whitespace()
             .filter(|w| {
+                let lw = w.to_lowercase();
+                if noise_words.contains(&lw.as_str()) {
+                    return false;
+                }
                 !(w.len() == 4
                     && w.chars().all(|c| c.is_ascii_digit())
                     && (*w >= "1950" && *w <= "2099"))
@@ -380,6 +405,75 @@ pub fn parse_filename_query(stem: &str) -> (Option<String>, String) {
 /// Official Cover Art Archive URL for a release.
 pub fn cover_art_archive_url(release_mbid: &str) -> String {
     format!("https://coverartarchive.org/release/{release_mbid}/front-500")
+}
+
+/// Returns true if a cached/raw API body is invalid JSON or represents an API error
+/// (e.g. AcoustID `{"status":"error",...}` or MusicBrainz `{"error":...}`).
+pub fn is_error_payload(body: &str) -> bool {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(body) else {
+        return true;
+    };
+    if val.get("status").and_then(|s| s.as_str()) == Some("error") {
+        return true;
+    }
+    if val.get("error").is_some() {
+        return true;
+    }
+    false
+}
+
+/// Validate and parse an AcoustID HTTP response. Never returns `Ok(vec![])` on HTTP or API errors.
+pub fn parse_acoustid_response(
+    status_code: u16,
+    body: &str,
+) -> Result<Vec<(String, f64)>, ChevelleError> {
+    let val = serde_json::from_str::<serde_json::Value>(body).map_err(|_| {
+        ChevelleError::InvalidArgument(format!(
+            "AcoustID returned an unreadable response (HTTP {status_code})."
+        ))
+    })?;
+
+    let is_api_error = val.get("status").and_then(|s| s.as_str()) == Some("error");
+    if !(200..300).contains(&status_code) || is_api_error {
+        let err_obj = val.get("error");
+        let code = err_obj.and_then(|e| e.get("code")).and_then(|c| c.as_i64());
+        let msg = err_obj
+            .and_then(|e| e.get("message"))
+            .and_then(|m| m.as_str())
+            .unwrap_or("unknown AcoustID error");
+
+        if code == Some(4) || msg.to_lowercase().contains("invalid api key") {
+            return Err(ChevelleError::InvalidArgument(
+                "AcoustID API key is invalid — create a free Application API key at \
+                 https://acoustid.org/new-application and update it in Settings."
+                    .to_string(),
+            ));
+        }
+
+        return Err(ChevelleError::InvalidArgument(format!(
+            "AcoustID API error (HTTP {status_code}): {msg}"
+        )));
+    }
+
+    Ok(parse_acoustid_recordings(body))
+}
+
+fn validate_mb_response(status_code: u16, body: &str) -> Result<(), ChevelleError> {
+    if !(200..300).contains(&status_code) {
+        let api_msg = serde_json::from_str::<serde_json::Value>(body)
+            .ok()
+            .and_then(|v| v.get("error").and_then(|e| e.as_str()).map(str::to_string));
+        let detail = api_msg.unwrap_or_else(|| format!("HTTP {status_code}"));
+        return Err(ChevelleError::InvalidArgument(format!(
+            "MusicBrainz API error ({detail})"
+        )));
+    }
+    if is_error_payload(body) {
+        return Err(ChevelleError::InvalidArgument(
+            "MusicBrainz returned an error payload".to_string(),
+        ));
+    }
+    Ok(())
 }
 
 /// Parse AcoustID lookup response into `(recording_mbid, score)` pairs.

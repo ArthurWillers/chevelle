@@ -638,7 +638,7 @@ ApplicationWindow {
 
                                         Button {
                                             objectName: "openSettingsFromTaggingButton"
-                                            visible: !backend.hasAcoustIdKey
+                                            visible: !backend.hasAcoustIdKey || backend.identifyWarnings.length > 0
                                             text: qsTr("Open Settings")
                                             Material.roundedScale: theme.radius
                                             focusPolicy: Qt.NoFocus

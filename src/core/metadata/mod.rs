@@ -188,7 +188,10 @@ pub async fn identify_target(
                         fallback_this = true;
                     }
                     Err(e) => {
-                        warnings.push(format!("AcoustID lookup error: {e}"));
+                        let msg = format!("AcoustID lookup error: {e}");
+                        if !warnings.contains(&msg) {
+                            warnings.push(msg);
+                        }
                         fallback_this = true;
                     }
                 },
@@ -232,7 +235,12 @@ pub async fn identify_target(
                     .await
                 {
                     Ok(recs) => recordings = recs,
-                    Err(e) => warnings.push(format!("MusicBrainz text search failed: {e}")),
+                    Err(e) => {
+                        let msg = format!("MusicBrainz text search failed: {e}");
+                        if !warnings.contains(&msg) {
+                            warnings.push(msg);
+                        }
+                    }
                 }
             }
         }

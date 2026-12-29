@@ -9,8 +9,8 @@ use chevelle::core::metadata::canonical::{
     ReleaseTrack, select_canonical_release, unify_album,
 };
 use chevelle::core::metadata::provider::{
-    MetadataCache, parse_acoustid_recordings, parse_filename_query, parse_mb_release_json,
-    parse_mb_search_recordings,
+    MetadataCache, is_error_payload, parse_acoustid_recordings, parse_acoustid_response,
+    parse_filename_query, parse_mb_release_json, parse_mb_search_recordings,
 };
 use chevelle::core::metadata::tagger::{
     TagSnapshot, TagState, apply_album_plan_with_backup, read_embedded_cover, read_tag_snapshot,
@@ -382,6 +382,53 @@ fn test_cli_json_contract_scan_plan_discs_and_drives() {
 }
 
 #[test]
+fn test_acoustid_http_400_invalid_api_key_is_not_cached_and_returns_clear_error() {
+    let error_body = r#"{"error": {"code": 4, "message": "invalid API key"}, "status": "error"}"#;
+
+    // 1. Parser must return a human-friendly error (never Ok(vec![])) and never leak secrets
+    let err = parse_acoustid_response(400, error_body)
+        .expect_err("HTTP 400 invalid API key must return Err");
+    let msg = err.to_string();
+    assert!(msg.contains("invalid"));
+    assert!(msg.contains("https://acoustid.org/new-application"));
+    assert!(msg.contains("Settings"));
+
+    // 2. Cache must refuse to store AcoustID or MusicBrainz error payloads
+    assert!(is_error_payload(error_body));
+    let mb_error = r#"{"error": "Your requests are exceeding the allowable rate limit."}"#;
+    assert!(is_error_payload(mb_error));
+
+    let tmp = TempDir::new().unwrap();
+    let cache = MetadataCache::new(tmp.path().to_path_buf());
+    cache.put("acoustid", "180:fakefp", error_body);
+    assert!(
+        cache.get("acoustid", "180:fakefp").is_none(),
+        "error payload must never be cached"
+    );
+
+    // 3. Previously poisoned cache files on disk must be invalidated and removed on read
+    // Seed a valid entry to locate the exact hashed filename, then overwrite it with a poisoned error.
+    let valid_body = r#"{"status":"ok","results":[]}"#;
+    cache.put("acoustid", "poison-key", valid_body);
+    let poisoned_file = std::fs::read_dir(tmp.path())
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap()
+        .path();
+    std::fs::write(&poisoned_file, error_body).unwrap();
+    assert!(poisoned_file.exists());
+    assert!(
+        cache.get("acoustid", "poison-key").is_none(),
+        "poisoned cache entry must be rejected"
+    );
+    assert!(
+        !poisoned_file.exists(),
+        "poisoned cache entry must be deleted on read"
+    );
+}
+
+#[test]
 fn test_parse_filename_query_cleans_ytdlp_restrict_filenames() {
     assert_eq!(
         parse_filename_query("01_Bon_Jovi_-_Livin_On_A_Prayer"),
@@ -395,6 +442,17 @@ fn test_parse_filename_query_cleans_ytdlp_restrict_filenames() {
         (
             Some("Bon Jovi".to_string()),
             "Never Say Goodbye".to_string()
+        )
+    );
+    assert_eq!(
+        parse_filename_query("08_Alphaville_-_Forever_Young_Official_Video_HD"),
+        (Some("Alphaville".to_string()), "Forever Young".to_string())
+    );
+    assert_eq!(
+        parse_filename_query("01 - Bon Jovi - Wanted Dead Or Alive (Official Music Video) [HD]"),
+        (
+            Some("Bon Jovi".to_string()),
+            "Wanted Dead Or Alive".to_string()
         )
     );
     assert_eq!(

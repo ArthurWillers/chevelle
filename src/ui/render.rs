@@ -446,7 +446,7 @@ fn draw_tagging_view(frame: &mut Frame, app: &mut App, area: Rect) {
         )),
         Line::from(Span::styled(
             if app.prefs.acoustid_api_key.is_some() {
-                "AcoustID key: configurada"
+                "AcoustID key: configurada ([5] editar)"
             } else {
                 "AcoustID key: ausente -> [5] Abrir Configuracoes"
             },
