@@ -24,6 +24,7 @@ pub async fn run_tui(cli: Cli) -> io::Result<()> {
     let mut terminal = Terminal::new(backend)?;
 
     let mut app = App::new(cli);
+    app.init_image_picker();
     app.spawn_drive_detection();
 
     let result = event_loop(&mut terminal, &mut app).await;

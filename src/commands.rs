@@ -1,0 +1,406 @@
+use std::path::PathBuf;
+
+use serde::Serialize;
+use tokio::sync::{mpsc, watch};
+
+use crate::cli::Command;
+use crate::core::burner::{BurnOptions, Burner, DriveInfo, disc_wav_paths};
+use crate::core::converter::Converter;
+use crate::core::error::ChevelleError;
+use crate::core::metadata::canonical::AlbumTagPlan;
+use crate::core::metadata::provider::OnlineMetadataClient;
+use crate::core::metadata::tagger::{
+    apply_album_plan_with_backup, default_backup_dir, undo_tag_backup,
+};
+use crate::core::metadata::{identify_target, scan_collection};
+use crate::core::preferences::Preferences;
+use crate::core::splitter::{SplitMode, Splitter, find_audio_files, format_mm_ss};
+
+#[derive(Debug, Serialize)]
+struct DiscPlanEntry {
+    id: usize,
+    total_seconds: f64,
+    total_formatted: String,
+    overflow: bool,
+    near_limit: bool,
+    tracks: Vec<DiscTrackEntry>,
+}
+
+#[derive(Debug, Serialize)]
+struct DiscTrackEntry {
+    path: PathBuf,
+    title: String,
+    display_title: String,
+    duration_seconds: f64,
+    duration_formatted: String,
+}
+
+#[derive(Debug, Serialize)]
+struct PlanDiscsOutput {
+    root: PathBuf,
+    mode: SplitMode,
+    capacity_minutes: f64,
+    total_tracks: usize,
+    total_seconds: f64,
+    discs: Vec<DiscPlanEntry>,
+    warnings: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct DrivesOutput {
+    drives: Vec<DriveInfo>,
+}
+
+#[derive(Debug, Serialize)]
+struct TagApplyOutput {
+    applied_files: usize,
+    backup_path: PathBuf,
+    cover_embedded: bool,
+}
+
+#[derive(Debug, Serialize)]
+struct TagUndoOutput {
+    restored_files: usize,
+    backup_path: PathBuf,
+}
+
+#[derive(Debug, Serialize)]
+struct ConvertOutput {
+    dest: PathBuf,
+    discs_converted: usize,
+    tracks_converted: usize,
+    errors: Vec<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct BurnOutput {
+    disc_id: usize,
+    device: String,
+    speed: u32,
+    verified: bool,
+    success: bool,
+}
+
+/// Execute a headless CLI subcommand and write human or JSON output to stdout.
+pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
+    let prefs = Preferences::load().preferences;
+
+    match cmd {
+        Command::Scan { path, json } => {
+            let report = scan_collection(&path)?;
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Scanned {} — {} audio track(s)",
+                    report.root.display(),
+                    report.tracks.len()
+                );
+                for t in &report.tracks {
+                    println!(
+                        "  [{:?}] {} ({})",
+                        t.tag_state,
+                        t.filename,
+                        format_mm_ss(t.duration_seconds)
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        Command::Identify {
+            path,
+            release_mbid,
+            json,
+        } => {
+            let report =
+                identify_target(&path, prefs.acoustid_api_key, release_mbid.as_deref()).await?;
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "Identify {}: {:?}",
+                    report.target.display(),
+                    report.decision
+                );
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+            }
+            Ok(())
+        }
+
+        Command::TagApply {
+            plan,
+            confirm,
+            fetch_cover,
+            backup_dir,
+            json,
+        } => {
+            if !confirm {
+                return Err(ChevelleError::InvalidArgument(
+                    "Refusing to modify tags without explicit --confirm flag.".into(),
+                ));
+            }
+            let raw = std::fs::read_to_string(&plan)?;
+            let album_plan: AlbumTagPlan = serde_json::from_str(&raw).map_err(|e| {
+                ChevelleError::InvalidArgument(format!("Invalid AlbumTagPlan JSON: {e}"))
+            })?;
+
+            let cover_bytes = if fetch_cover {
+                let client = OnlineMetadataClient::new(prefs.acoustid_api_key)?;
+                client
+                    .fetch_cover_art(&album_plan.release_mbid, &album_plan.release_group_mbid)
+                    .await
+                    .map(|(bytes, _)| bytes)
+            } else {
+                None
+            };
+
+            let bdir = backup_dir.unwrap_or_else(default_backup_dir);
+            let backup_path =
+                apply_album_plan_with_backup(&album_plan, cover_bytes.as_deref(), &bdir)?;
+
+            let out = TagApplyOutput {
+                applied_files: album_plan.file_plans.len(),
+                backup_path,
+                cover_embedded: cover_bytes.is_some(),
+            };
+            if json {
+                print_json(&out)?;
+            } else {
+                println!(
+                    "Applied tags to {} file(s). Backup: {}",
+                    out.applied_files,
+                    out.backup_path.display()
+                );
+            }
+            Ok(())
+        }
+
+        Command::TagUndo { backup, json } => {
+            let restored = undo_tag_backup(&backup)?;
+            let out = TagUndoOutput {
+                restored_files: restored,
+                backup_path: backup,
+            };
+            if json {
+                print_json(&out)?;
+            } else {
+                println!("Restored tags on {} file(s).", out.restored_files);
+            }
+            Ok(())
+        }
+
+        Command::PlanDiscs {
+            path,
+            mode,
+            capacity,
+            json,
+        } => {
+            let split_mode: SplitMode = mode.into();
+            let splitter = Splitter::new(capacity)
+                .map_err(|e| ChevelleError::InvalidArgument(e.to_string()))?;
+            let files = find_audio_files(&path)?;
+            let loaded = splitter.load_tracks(&files);
+            let split = splitter.split(&loaded.tracks, split_mode);
+
+            let mut warnings = loaded.warnings;
+            warnings.extend(split.warnings);
+
+            let total_seconds: f64 = split.discs.iter().map(|d| d.total_seconds()).sum();
+            let discs: Vec<DiscPlanEntry> = split
+                .discs
+                .iter()
+                .map(|d| {
+                    let mins = d.total_seconds() / 60.0;
+                    DiscPlanEntry {
+                        id: d.id,
+                        total_seconds: d.total_seconds(),
+                        total_formatted: format_mm_ss(d.total_seconds()),
+                        overflow: mins > 80.0,
+                        near_limit: (74.0..=80.0).contains(&mins),
+                        tracks: d
+                            .tracks
+                            .iter()
+                            .map(|t| DiscTrackEntry {
+                                path: t.path.clone(),
+                                title: t.title.clone(),
+                                display_title: t.display_title().to_string(),
+                                duration_seconds: t.duration,
+                                duration_formatted: format_mm_ss(t.duration),
+                            })
+                            .collect(),
+                    }
+                })
+                .collect();
+
+            let out = PlanDiscsOutput {
+                root: path,
+                mode: split_mode,
+                capacity_minutes: capacity,
+                total_tracks: loaded.tracks.len(),
+                total_seconds,
+                discs,
+                warnings,
+            };
+            if json {
+                print_json(&out)?;
+            } else {
+                println!(
+                    "Planned {} track(s) across {} disc(s) [{}]",
+                    out.total_tracks,
+                    out.discs.len(),
+                    out.mode.label()
+                );
+                for d in &out.discs {
+                    println!(
+                        "  CD {}: {} tracks, {}",
+                        d.id,
+                        d.tracks.len(),
+                        d.total_formatted
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        Command::Drives { json } => {
+            let drives = match Burner::new(&prefs.burn_device, prefs.burn_speed) {
+                Ok(b) => b.get_available_drives().await,
+                Err(_) => Vec::new(),
+            };
+            let out = DrivesOutput { drives };
+            if json {
+                print_json(&out)?;
+            } else if out.drives.is_empty() {
+                println!("No optical drives detected.");
+            } else {
+                for d in &out.drives {
+                    println!("  {} — {}", d.device, d.description);
+                }
+            }
+            Ok(())
+        }
+
+        Command::Convert {
+            path,
+            dest,
+            mode,
+            normalize,
+            json,
+        } => {
+            let split_mode: SplitMode = mode.into();
+            let splitter = Splitter::default();
+            let files = find_audio_files(&path)?;
+            let loaded = splitter.load_tracks(&files);
+            let split = splitter.split(&loaded.tracks, split_mode);
+            std::fs::create_dir_all(&dest)?;
+            Converter::check_disk_space(&dest, &split.discs)?;
+            let converter = Converter::new()?;
+
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let (tx, mut rx) = mpsc::unbounded_channel();
+            converter
+                .convert_batch(&split.discs, &dest, normalize, cancel_rx, tx)
+                .await?;
+
+            let mut tracks_converted = 0usize;
+            let mut errors = Vec::new();
+            while let Ok(st) = rx.try_recv() {
+                if let Some(err) = st.error {
+                    errors.push(format!("{}: {err}", st.filename));
+                } else if !st.completed {
+                    tracks_converted += 1;
+                }
+            }
+
+            let out = ConvertOutput {
+                dest,
+                discs_converted: split.discs.len(),
+                tracks_converted,
+                errors,
+            };
+            if json {
+                print_json(&out)?;
+            } else {
+                println!(
+                    "Converted {} track(s) into {} disc folder(s).",
+                    out.tracks_converted, out.discs_converted
+                );
+            }
+            Ok(())
+        }
+
+        Command::Burn {
+            path,
+            dest,
+            disc,
+            mode,
+            device,
+            speed,
+            confirm,
+            verify,
+            no_cd_text,
+            no_eject,
+            json,
+        } => {
+            if !confirm {
+                return Err(ChevelleError::InvalidArgument(
+                    "Refusing to burn optical media without explicit --confirm flag.".into(),
+                ));
+            }
+            let split_mode: SplitMode = mode.into();
+            let splitter = Splitter::default();
+            let files = find_audio_files(&path)?;
+            let loaded = splitter.load_tracks(&files);
+            let split = splitter.split(&loaded.tracks, split_mode);
+            let target_disc =
+                split.discs.iter().find(|d| d.id == disc).ok_or_else(|| {
+                    ChevelleError::InvalidArgument(format!("Disc {disc} not found"))
+                })?;
+
+            let wavs = disc_wav_paths(target_disc, split.discs.len(), &dest);
+            let dev = device.unwrap_or(prefs.burn_device);
+            let spd = speed.unwrap_or(prefs.burn_speed);
+            let burner = Burner::new(&dev, spd)?;
+            let opts = BurnOptions {
+                eject: !no_eject,
+                cd_text: !no_cd_text,
+                verify_after_burn: verify,
+                disc_title: target_disc.album_title().map(str::to_string),
+                disc_artist: target_disc.album_artist().map(str::to_string),
+            };
+
+            let (_cancel_tx, cancel_rx) = watch::channel(false);
+            let (tx, _rx) = mpsc::unbounded_channel();
+            burner
+                .burn_disc(&wavs, Some(&target_disc.tracks), &opts, cancel_rx, tx)
+                .await?;
+
+            let out = BurnOutput {
+                disc_id: target_disc.id,
+                device: dev,
+                speed: spd,
+                verified: verify,
+                success: true,
+            };
+            if json {
+                print_json(&out)?;
+            } else {
+                println!(
+                    "Burned CD {} on {} at {}x.",
+                    out.disc_id, out.device, out.speed
+                );
+            }
+            Ok(())
+        }
+    }
+}
+
+fn print_json<T: Serialize>(value: &T) -> Result<(), ChevelleError> {
+    let s = serde_json::to_string_pretty(value)
+        .map_err(|e| ChevelleError::InvalidArgument(e.to_string()))?;
+    println!("{s}");
+    Ok(())
+}

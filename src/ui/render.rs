@@ -3,6 +3,7 @@ use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
 use ratatui::style::{Color, Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
+use ratatui_image::StatefulImage;
 
 use crate::core::burner::BurnPhase;
 use crate::core::splitter::format_mm_ss;
@@ -197,6 +198,18 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
         ]),
     ];
 
+    let top_cols = if app.cover_protocol.is_some() || app.cover_fallback_text.is_some() {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Min(30), Constraint::Length(16)])
+            .split(chunks[0])
+    } else {
+        Layout::default()
+            .direction(Direction::Horizontal)
+            .constraints([Constraint::Percentage(100)])
+            .split(chunks[0])
+    };
+
     frame.render_widget(
         Paragraph::new(info_lines).block(
             Block::default()
@@ -205,8 +218,28 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
                 .title(" Project ")
                 .style(Style::default().bg(BG_PANEL)),
         ),
-        chunks[0],
+        top_cols[0],
     );
+
+    if top_cols.len() > 1 {
+        let cover_block = Block::default()
+            .borders(Borders::ALL)
+            .border_style(Style::default().fg(FG_MUTED))
+            .title(" Cover ")
+            .style(Style::default().bg(BG_PANEL));
+        let inner = cover_block.inner(top_cols[1]);
+        frame.render_widget(cover_block, top_cols[1]);
+        if let Some(ref mut proto) = app.cover_protocol {
+            frame.render_stateful_widget(StatefulImage::default(), inner, proto);
+        } else if let Some(ref info) = app.cover_fallback_text {
+            frame.render_widget(
+                Paragraph::new(info.as_str())
+                    .style(Style::default().fg(FG_MUTED))
+                    .wrap(Wrap { trim: true }),
+                inner,
+            );
+        }
+    }
 
     app.preview_rect = chunks[1];
     draw_disc_preview(frame, app, chunks[1]);

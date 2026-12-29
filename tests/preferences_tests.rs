@@ -32,6 +32,7 @@ fn test_save_and_reload_preferences() {
         split_mode: SplitMode::FillGaps,
         source_path: Some(src_dir),
         dest_path: Some(dst_dir),
+        acoustid_api_key: None,
     };
 
     prefs.save_to_path(&config_path).unwrap();

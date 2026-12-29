@@ -3,11 +3,14 @@ use std::path::{Path, PathBuf};
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
 use ratatui::layout::Rect;
+use ratatui_image::picker::Picker;
+use ratatui_image::protocol::StatefulProtocol;
 use tokio::sync::{mpsc, watch};
 
 use crate::cli::Cli;
 use crate::core::burner::{BurnOptions, BurnPhase, BurnStatus, Burner, DriveInfo, disc_wav_paths};
 use crate::core::converter::{ConversionStatus, Converter};
+use crate::core::metadata::tagger::{describe_cover_bytes, read_embedded_cover};
 use crate::core::preferences::Preferences;
 use crate::core::splitter::{Disc, Splitter, Track, find_audio_files};
 
@@ -155,6 +158,11 @@ pub struct App {
     // Detected optical drives
     pub detected_drives: Vec<DriveInfo>,
 
+    // Optional cover art preview (Kitty/Sixel/Halfblocks via ratatui-image, text fallback)
+    pub image_picker: Picker,
+    pub cover_protocol: Option<StatefulProtocol>,
+    pub cover_fallback_text: Option<String>,
+
     // Status message & severity label
     pub status_message: String,
     pub status_is_error: bool,
@@ -223,6 +231,9 @@ impl App {
             disc_states: HashMap::new(),
             failed_disc_id: None,
             detected_drives: Vec::new(),
+            image_picker: Picker::from_fontsize((8, 16)),
+            cover_protocol: None,
+            cover_fallback_text: None,
             status_message: outcome.warning.unwrap_or_else(|| {
                 if outcome.migrated_from_legacy {
                     "Migrated legacy ~/.config/chevelle.json to XDG config.".to_string()
@@ -255,6 +266,30 @@ impl App {
         }
 
         app
+    }
+
+    /// Query terminal graphics protocol (Kitty/Sixel/Halfblocks) when running interactively.
+    pub fn init_image_picker(&mut self) {
+        if let Ok(picker) = Picker::from_query_stdio() {
+            self.image_picker = picker;
+            self.refresh_cover_preview();
+        }
+    }
+
+    /// Refresh embedded cover preview from the first loaded track that has cover art.
+    pub fn refresh_cover_preview(&mut self) {
+        self.cover_protocol = None;
+        self.cover_fallback_text = None;
+
+        for track in &self.tracks {
+            if let Some(bytes) = read_embedded_cover(&track.path) {
+                self.cover_fallback_text = Some(describe_cover_bytes(&bytes));
+                if let Ok(dyn_img) = image::load_from_memory(&bytes) {
+                    self.cover_protocol = Some(self.image_picker.new_resize_protocol(dyn_img));
+                }
+                break;
+            }
+        }
     }
 
     /// Spawn background detection of optical drives.
@@ -596,6 +631,7 @@ impl App {
                 self.disc_states.clear();
                 self.failed_disc_id = None;
                 self.preview_scroll = 0;
+                self.refresh_cover_preview();
 
                 let warn_note = if loaded.warnings.is_empty() && split.warnings.is_empty() {
                     String::new()
