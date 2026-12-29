@@ -197,7 +197,9 @@ private slots:
                       "    echo '{\"url\":\"https://example.com/pl\",\"is_playlist\":true,\"title\":\"Demo Playlist\",\"uploader\":\"Band\",\"item_count\":2,\"total_duration_seconds\":300.0,\"items\":[{\"index\":1,\"id\":\"1\",\"title\":\"First\",\"duration_seconds\":120.0},{\"index\":2,\"id\":\"2\",\"title\":\"Second\",\"duration_seconds\":180.0}]}'\n"
                       "    ;;\n"
                       "  download)\n"
-                      "    echo '{\"url\":\"https://example.com/pl\",\"dest_dir\":\"/tmp/dl\",\"format\":\"flac\",\"downloaded_files\":[\"/tmp/dl/01 - First.flac\"]}'\n"
+                      "    echo '{\"type\":\"progress\",\"item_index\":1,\"playlist_index\":1,\"total_items\":1,\"status\":\"downloading\",\"item_percent\":50.0,\"overall_percent\":50.0,\"speed\":\"2.0MiB/s\",\"eta\":\"00:02\",\"title\":\"First\",\"message\":\"\",\"completed\":false,\"error\":null}'\n"
+                      "    echo '{\"type\":\"progress\",\"item_index\":1,\"playlist_index\":1,\"total_items\":1,\"status\":\"completed\",\"item_percent\":100.0,\"overall_percent\":100.0,\"speed\":null,\"eta\":null,\"title\":\"First\",\"message\":\"\",\"completed\":false,\"error\":null}'\n"
+                      "    echo '{\"type\":\"summary\",\"url\":\"https://example.com/pl\",\"dest_dir\":\"/tmp/dl\",\"format\":\"flac\",\"downloaded_files\":[\"/tmp/dl/01 - First.flac\"]}'\n"
                       "    ;;\n"
                       "esac\n"));
         QFile::setPermissions(fakeCore, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -224,15 +226,29 @@ private slots:
         backend.undoTags();
         QTRY_VERIFY(!backend.canUndoTags());
 
+        // Probe-first enforcement: cannot start download before listing tracks
+        QVERIFY(!backend.canStartDownload());
+
         backend.probeDownload("https://example.com/pl");
         QTRY_COMPARE(backend.downloadItems().size(), 2);
         QCOMPARE(backend.downloadTitle(), QString("Demo Playlist"));
+        QVERIFY(backend.allDownloadItemsSelected());
+        QVERIFY(backend.canStartDownload());
+
+        backend.selectAllDownloadItems(false);
+        QCOMPARE(backend.downloadSelectedCount(), 0);
+        QVERIFY(!backend.canStartDownload());
+        backend.selectAllDownloadItems(true);
+        QCOMPARE(backend.downloadSelectedCount(), 2);
 
         backend.toggleDownloadItem(2);
         QVERIFY(!backend.downloadItems().at(1).toMap().value("selected").toBool());
+        QCOMPARE(backend.downloadSelectedCount(), 1);
 
         backend.startDownload("https://example.com/pl", "/tmp/dl");
         QTRY_COMPARE(backend.downloadDoneDir(), QString("/tmp/dl"));
+        QCOMPARE(backend.downloadOverallPercent(), 100.0);
+        QCOMPARE(backend.downloadItems().at(0).toMap().value("status").toString(), QString("completed"));
     }
 
     void themeFallsBack() {

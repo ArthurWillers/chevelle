@@ -3,6 +3,7 @@
 #include <QEventLoopLocker>
 #include <QJsonDocument>
 #include <QObject>
+#include <QPointer>
 #include <QProcess>
 #include <QString>
 #include <QStringList>
@@ -21,6 +22,10 @@ class Backend : public QObject {
     Q_PROPERTY(QVariantList drives READ drives NOTIFY stateChanged)
     Q_PROPERTY(bool hasLocalDrive READ hasLocalDrive NOTIFY stateChanged)
     Q_PROPERTY(QString primaryDrive READ primaryDrive NOTIFY stateChanged)
+    Q_PROPERTY(bool hasFfmpeg READ hasFfmpeg CONSTANT)
+    Q_PROPERTY(bool hasWodim READ hasWodim CONSTANT)
+    Q_PROPERTY(bool hasFpcalc READ hasFpcalc CONSTANT)
+    Q_PROPERTY(bool hasYtDlp READ hasYtDlp CONSTANT)
     Q_PROPERTY(QString identifyDecision READ identifyDecision NOTIFY stateChanged)
     Q_PROPERTY(QString identifyReason READ identifyReason NOTIFY stateChanged)
     Q_PROPERTY(QVariantList candidates READ candidates NOTIFY stateChanged)
@@ -33,10 +38,21 @@ class Backend : public QObject {
     Q_PROPERTY(QString albumYear READ albumYear NOTIFY stateChanged)
     Q_PROPERTY(bool canApplyTags READ canApplyTags NOTIFY stateChanged)
     Q_PROPERTY(bool canUndoTags READ canUndoTags NOTIFY stateChanged)
+
+    // Download section state (probe first -> select -> overall & per-track live progress)
     Q_PROPERTY(QString downloadTitle READ downloadTitle NOTIFY stateChanged)
     Q_PROPERTY(QString downloadFormat READ downloadFormat NOTIFY stateChanged)
     Q_PROPERTY(QString downloadDest READ downloadDest NOTIFY stateChanged)
     Q_PROPERTY(QVariantList downloadItems READ downloadItems NOTIFY stateChanged)
+    Q_PROPERTY(int downloadSelectedCount READ downloadSelectedCount NOTIFY stateChanged)
+    Q_PROPERTY(bool allDownloadItemsSelected READ allDownloadItemsSelected NOTIFY stateChanged)
+    Q_PROPERTY(bool canStartDownload READ canStartDownload NOTIFY stateChanged)
+    Q_PROPERTY(bool downloadActive READ downloadActive NOTIFY stateChanged)
+    Q_PROPERTY(double downloadOverallPercent READ downloadOverallPercent NOTIFY stateChanged)
+    Q_PROPERTY(int downloadCurrentItem READ downloadCurrentItem NOTIFY stateChanged)
+    Q_PROPERTY(int downloadTotalItems READ downloadTotalItems NOTIFY stateChanged)
+    Q_PROPERTY(QString downloadSpeed READ downloadSpeed NOTIFY stateChanged)
+    Q_PROPERTY(QString downloadEta READ downloadEta NOTIFY stateChanged)
     Q_PROPERTY(QString downloadDoneDir READ downloadDoneDir NOTIFY stateChanged)
     Q_PROPERTY(QString downloadError READ downloadError NOTIFY stateChanged)
 
@@ -52,6 +68,10 @@ public:
     QVariantList drives() const { return m_drives; }
     bool hasLocalDrive() const { return !m_drives.isEmpty(); }
     QString primaryDrive() const;
+    bool hasFfmpeg() const { return m_hasFfmpeg; }
+    bool hasWodim() const { return m_hasWodim; }
+    bool hasFpcalc() const { return m_hasFpcalc; }
+    bool hasYtDlp() const { return m_hasYtDlp; }
     QString identifyDecision() const { return m_identifyDecision; }
     QString identifyReason() const { return m_identifyReason; }
     QVariantList candidates() const { return m_candidates; }
@@ -64,10 +84,20 @@ public:
     QString albumYear() const { return m_albumYear; }
     bool canApplyTags() const { return !m_planJsonPath.isEmpty() && !m_tagPreview.isEmpty(); }
     bool canUndoTags() const { return !m_lastBackupPath.isEmpty(); }
+
     QString downloadTitle() const { return m_downloadTitle; }
     QString downloadFormat() const { return m_downloadFormat; }
     QString downloadDest() const { return m_downloadDest; }
     QVariantList downloadItems() const { return m_downloadItems; }
+    int downloadSelectedCount() const;
+    bool allDownloadItemsSelected() const;
+    bool canStartDownload() const { return !m_downloadItems.isEmpty() && downloadSelectedCount() > 0 && !m_downloadActive && !busy(); }
+    bool downloadActive() const { return m_downloadActive; }
+    double downloadOverallPercent() const { return m_downloadOverallPercent; }
+    int downloadCurrentItem() const { return m_downloadCurrentItem; }
+    int downloadTotalItems() const { return m_downloadTotalItems; }
+    QString downloadSpeed() const { return m_downloadSpeed; }
+    QString downloadEta() const { return m_downloadEta; }
     QString downloadDoneDir() const { return m_downloadDoneDir; }
     QString downloadError() const { return m_downloadError; }
 
@@ -83,8 +113,10 @@ public:
     Q_INVOKABLE void toggleSplitMode();
     Q_INVOKABLE void probeDownload(const QString &url);
     Q_INVOKABLE void toggleDownloadItem(int index);
+    Q_INVOKABLE void selectAllDownloadItems(bool selected);
     Q_INVOKABLE void cycleDownloadFormat();
     Q_INVOKABLE void startDownload(const QString &url, const QString &destDir);
+    Q_INVOKABLE void cancelDownload();
     Q_INVOKABLE void openDownloadedInCollection();
 
 signals:
@@ -95,10 +127,16 @@ private:
     void runCoreJson(const QStringList &args, std::function<void(const QJsonDocument &, const QString &)> onDone);
     void planDiscs();
     void handleIdentifyResult(const QJsonDocument &doc, const QString &error);
+    void handleDownloadProgressEvent(const QJsonObject &obj);
 
     QString m_coreBinary;
     QTemporaryDir m_tempDir;
     int m_runningJobs = 0;
+
+    bool m_hasFfmpeg = false;
+    bool m_hasWodim = false;
+    bool m_hasFpcalc = false;
+    bool m_hasYtDlp = false;
 
     QString m_folderPath;
     QString m_statusMessage;
@@ -124,6 +162,14 @@ private:
     QString m_downloadFormat = QStringLiteral("flac");
     QString m_downloadDest;
     QVariantList m_downloadItems;
+    bool m_downloadActive = false;
+    double m_downloadOverallPercent = 0.0;
+    int m_downloadCurrentItem = 0;
+    int m_downloadTotalItems = 0;
+    QString m_downloadSpeed;
+    QString m_downloadEta;
     QString m_downloadDoneDir;
     QString m_downloadError;
+    QPointer<QProcess> m_downloadProcess;
+    QByteArray m_downloadStdoutBuf;
 };
