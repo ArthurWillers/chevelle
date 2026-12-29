@@ -2,6 +2,7 @@
     <qresource prefix="/">
         <file alias="Main.qml">Main.qml</file>
         <file alias="chevelle-desktop.svg">../share/chevelle-desktop.svg</file>
+        <file alias="chevelle-logo.svg">../../assets/chevelle-logo.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
         <file alias="i18n/pt-BR.json">i18n/pt-BR.json</file>

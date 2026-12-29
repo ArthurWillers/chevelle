@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/chevelle-logo.svg" alt="Chevelle" width="260" />
+</p>
+
 # Chevelle
 
 > **The Muscle Car of CD Burning.**

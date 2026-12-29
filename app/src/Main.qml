@@ -21,7 +21,7 @@ ApplicationWindow {
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     // Unified 4 sections matching the TUI: 0=Collection, 1=Tagging, 2=Discs, 3=Download
     property int mode: 0
-    readonly property bool typing: folderDialog.opened || downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus
+    readonly property bool typing: downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus
     readonly property color sidebarBg: theme.colors.dark_background || theme.background
     readonly property color surfaceBg: theme.colors.lighter_background || theme.background
     readonly property color borderCol: theme.colors.selection || theme.colors.muted || theme.foreground
@@ -31,7 +31,7 @@ ApplicationWindow {
 
     Shortcut { sequence: "?"; enabled: !win.typing; onActivated: help.opened ? help.close() : help.open() }
     Shortcut { sequence: "Q"; enabled: !win.typing; onActivated: Qt.quit() }
-    Shortcut { sequence: "O"; enabled: !win.typing; onActivated: folderDialog.open() }
+    Shortcut { sequence: "O"; enabled: !win.typing; onActivated: backend.pickCollectionFolder() }
     Shortcut { sequence: "1"; enabled: !win.typing; onActivated: win.mode = 0 }
     Shortcut { sequence: "2"; enabled: !win.typing; onActivated: win.mode = 1 }
     Shortcut { sequence: "3"; enabled: !win.typing; onActivated: win.mode = 2 }
@@ -62,10 +62,10 @@ ApplicationWindow {
                     anchors.fill: parent
                     spacing: 0
 
-                    // Discreet brand header
+                    // Discreet brand header with live Omarchy-themed logo tile
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 68
+                        Layout.preferredHeight: 72
 
                         RowLayout {
                             anchors.fill: parent
@@ -73,12 +73,24 @@ ApplicationWindow {
                             anchors.rightMargin: 14
                             spacing: 12
 
-                            Image {
-                                Layout.preferredWidth: 40
-                                Layout.preferredHeight: 40
+                            Rectangle {
+                                objectName: "sidebarLogoTile"
+                                Layout.preferredWidth: 44
+                                Layout.preferredHeight: 44
                                 Layout.alignment: Qt.AlignVCenter
-                                source: "qrc:/chevelle-desktop.svg"
-                                fillMode: Image.PreserveAspectFit
+                                radius: Math.max(8, theme.radius)
+                                color: theme.colors.darker_background || theme.background
+                                border.color: theme.accent
+                                border.width: 2
+
+                                Image {
+                                    anchors.centerIn: parent
+                                    width: 38
+                                    height: 38
+                                    source: "qrc:/chevelle-logo.svg"
+                                    fillMode: Image.PreserveAspectFit
+                                    smooth: false
+                                }
                             }
 
                             ColumnLayout {
@@ -265,7 +277,7 @@ ApplicationWindow {
                             highlighted: true
                             Material.roundedScale: theme.radius
                             focusPolicy: Qt.NoFocus
-                            onClicked: folderDialog.open()
+                            onClicked: backend.pickCollectionFolder()
                             contentItem: Label {
                                 text: openButton.text
                                 font: openButton.font
@@ -755,6 +767,14 @@ ApplicationWindow {
                                 }
 
                                 Button {
+                                    objectName: "browseUsbButton"
+                                    text: qsTr("Browse")
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: backend.pickUsbFolder()
+                                }
+
+                                Button {
                                     objectName: "usbCapacityButton"
                                     text: qsTr("Capacity: %1").arg(backend.usbCapacity)
                                     Material.roundedScale: theme.radius
@@ -904,6 +924,15 @@ ApplicationWindow {
                                     text: backend.downloadDest
                                     placeholderText: qsTr("Download folder")
                                     enabled: !backend.downloadActive
+                                }
+
+                                Button {
+                                    objectName: "browseDownloadButton"
+                                    text: qsTr("Browse")
+                                    enabled: !backend.downloadActive
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: backend.pickDownloadFolder()
                                 }
 
                                 Button {
@@ -1181,43 +1210,6 @@ ApplicationWindow {
                         }
                     }
                 }
-            }
-        }
-    }
-
-    Dialog {
-        id: folderDialog
-        objectName: "folderDialog"
-        anchors.centerIn: Overlay.overlay
-        modal: true
-        title: qsTr("Open Audio Folder")
-        Material.roundedScale: theme.radius
-        background: Rectangle {
-            color: theme.background
-            border.color: win.borderCol
-            radius: theme.radius
-        }
-        standardButtons: Dialog.Ok | Dialog.Cancel
-        onOpened: {
-            folderField.text = backend.folderPath
-            folderField.forceActiveFocus()
-        }
-        onAccepted: if (folderField.text.trim() !== "") {
-            backend.openFolder(folderField.text.trim())
-        }
-
-        Item {
-            implicitWidth: 420
-            implicitHeight: folderField.implicitHeight
-            LayoutMirroring.enabled: win.rightToLeft
-            LayoutMirroring.childrenInherit: true
-
-            TextField {
-                id: folderField
-                objectName: "folderField"
-                anchors.fill: parent
-                placeholderText: qsTr("Folder path")
-                onAccepted: folderDialog.accept()
             }
         }
     }
