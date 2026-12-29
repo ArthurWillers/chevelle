@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Chevelle
+Comment=Master, tag, download, and prepare Audio CDs for Linux
+Comment[pt_BR]=Masterize, etiquete, baixe e prepare CDs de áudio no Linux
+Comment[da]=Forbered, mærk, hent og saml lyd-cd'er på Linux
+Exec=chevelle-desktop %f
+Icon=chevelle-desktop
+Terminal=false
+Categories=AudioVideo;Audio;DiscBurning;
+StartupWMClass=chevelle-desktop

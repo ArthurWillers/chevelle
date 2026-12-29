@@ -7,6 +7,10 @@ arch=('x86_64')
 url="https://github.com/ArthurWillers/chevelle"
 license=('GPL-3.0-only')
 depends=('ffmpeg' 'cdrkit')
+optdepends=(
+  'chromaprint: audio fingerprinting via fpcalc for AcoustID/MusicBrainz tagging'
+  'yt-dlp: download audio tracks and playlists'
+)
 makedepends=('cargo')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
 sha256sums=('SKIP')

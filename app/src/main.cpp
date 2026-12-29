@@ -1,4 +1,4 @@
-// chevelle — one line on what it does.
+// chevelle-desktop — Omarchy Qt Quick companion app for Chevelle.
 
 #include <QGuiApplication>
 #include <QIcon>
@@ -16,14 +16,14 @@
 
 int main(int argc, char *argv[]) {
     QGuiApplication app(argc, argv);
-    app.setApplicationName("chevelle");
-    app.setApplicationVersion("0.1.0");
+    app.setApplicationName("chevelle-desktop");
+    app.setApplicationVersion("0.2.0");
 
-    // Matches the window to chevelle.desktop, so the compositor (Wayland app_id)
+    // Matches the window to chevelle-desktop.desktop, so the compositor (Wayland app_id)
     // and the launcher pick up the installed icon. The compiled-in copy covers
     // a run from build/, and needs qt6-svg's icon engine.
-    app.setDesktopFileName("chevelle");
-    app.setWindowIcon(QIcon::fromTheme("chevelle", QIcon(":/chevelle.svg")));
+    app.setDesktopFileName("chevelle-desktop");
+    app.setWindowIcon(QIcon::fromTheme("chevelle-desktop", QIcon(":/chevelle-desktop.svg")));
 
     QQuickStyle::setStyle("Material");
 

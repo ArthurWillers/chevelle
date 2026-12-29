@@ -2,7 +2,7 @@
 
 > **The Muscle Car of CD Burning.**
 
-A fast, single-binary Linux TUI (Terminal User Interface) for mastering and burning Audio CDs. **Chevelle** orchestrates `ffmpeg` and `wodim` with a keyboard-first, mouse-friendly `ratatui` interface.
+A fast, single-binary Linux TUI and JSON CLI (**`chevelle`**) plus an Omarchy Qt Quick companion app (**`chevelle-desktop`**) for downloading, tagging, mastering, and burning Audio CDs. **Chevelle** orchestrates `ffmpeg`, `wodim`, `fpcalc`, and `yt-dlp`.
 
 > **Legacy Python version:** The original Python/Textual implementation remains preserved on the `master` branch / previous release tag.
 
@@ -16,7 +16,9 @@ A fast, single-binary Linux TUI (Terminal User Interface) for mastering and burn
 - **Multi-Disc Resume:** Tracks burned/failed discs so large collections can resume from the failed disc instead of starting over.
 - **Optical Drive Detection:** Automatically detects available `/dev/sr*` drives instead of hardcoding `/dev/sr0`.
 - **CD-RW Erase & Optional Verification:** Fast-blank CD-RW discs with progress, plus optional post-burn TOC verification (disabled by default).
-- **XDG Preferences:** Saves settings to `$XDG_CONFIG_HOME/chevelle/config.toml` and automatically migrates legacy `~/.config/chevelle.json` once.
+- **Audio & Playlist Download:** Optional `yt-dlp` orchestration to inspect playlists, pick tracks, choose audio format (`flac`/`mp3`/`opus`/`m4a`/`wav`) and bitrate, and load directly into the collection.
+- **Canonical Metadata & Cover Art:** Chromaprint (`fpcalc`) + AcoustID + MusicBrainz canonical album matching, Cover Art Archive embedding, before/after preview, and backup/undo.
+- **Omarchy Desktop App (`chevelle-desktop`):** Native C++/Qt Quick app in `app/` consuming the `chevelle` JSON CLI (no binary name collision with `chevelle`).
 
 ## Requirements
 
@@ -28,6 +30,8 @@ sudo apt update && sudo apt install ffmpeg wodim
 
 # Arch Linux
 sudo pacman -S ffmpeg cdrkit
+# Optional: chromaprint (fpcalc) and yt-dlp
+sudo pacman -S chromaprint yt-dlp
 
 # Fedora
 sudo dnf install ffmpeg wodim
