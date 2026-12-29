@@ -21,7 +21,7 @@ ApplicationWindow {
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     // Unified 4 sections matching the TUI: 0=Collection, 1=Tagging, 2=Discs, 3=Download
     property int mode: 0
-    readonly property bool typing: folderDialog.opened || downloadUrlField.activeFocus || downloadDestField.activeFocus
+    readonly property bool typing: folderDialog.opened || downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus
     readonly property color sidebarBg: theme.colors.dark_background || theme.background
     readonly property color surfaceBg: theme.colors.lighter_background || theme.background
     readonly property color borderCol: theme.colors.selection || theme.colors.muted || theme.foreground
@@ -294,8 +294,17 @@ ApplicationWindow {
                         }
 
                         Button {
-                            objectName: "modeButton"
+                            objectName: "targetMediaButton"
                             visible: win.mode === 2
+                            text: backend.targetMedia === "cd" ? qsTr("Target: Audio CD") : qsTr("Target: USB Pendrive")
+                            Material.roundedScale: theme.radius
+                            focusPolicy: Qt.NoFocus
+                            onClicked: backend.toggleTargetMedia()
+                        }
+
+                        Button {
+                            objectName: "modeButton"
+                            visible: win.mode === 2 && backend.targetMedia === "cd"
                             text: qsTr("Switch Split Mode")
                             Material.roundedScale: theme.radius
                             focusPolicy: Qt.NoFocus
@@ -652,7 +661,7 @@ ApplicationWindow {
                     }
 
                     // --------------------------------------------------------
-                    // Page 2: Discs
+                    // Page 2: Discs (Audio CD ~80 min OR USB Pendrive)
                     // --------------------------------------------------------
                     Item {
                         ColumnLayout {
@@ -660,7 +669,9 @@ ApplicationWindow {
                             anchors.margins: 24
                             spacing: 14
 
+                            // Audio CD mode
                             Label {
+                                visible: backend.targetMedia === "cd"
                                 text: backend.splitMode === "sequential"
                                       ? qsTr("Split mode: Sequential")
                                       : qsTr("Split mode: Fill Gaps")
@@ -669,6 +680,7 @@ ApplicationWindow {
                             }
 
                             Rectangle {
+                                visible: backend.targetMedia === "cd"
                                 Layout.fillWidth: true
                                 Layout.fillHeight: true
                                 radius: Math.max(4, theme.radius)
@@ -726,6 +738,114 @@ ApplicationWindow {
                                     color: win.mutedCol
                                 }
                             }
+
+                            // USB Pendrive mode
+                            RowLayout {
+                                visible: backend.targetMedia === "usb"
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                TextField {
+                                    id: usbDestField
+                                    objectName: "usbDestField"
+                                    Layout.fillWidth: true
+                                    text: backend.usbDest
+                                    placeholderText: qsTr("USB pendrive mount path (e.g. /run/media/...)")
+                                }
+
+                                Button {
+                                    objectName: "usbCapacityButton"
+                                    text: qsTr("Capacity: %1").arg(backend.usbCapacity)
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: backend.cycleUsbCapacity()
+                                }
+
+                                Button {
+                                    objectName: "usbLayoutButton"
+                                    text: backend.usbLayout === "flat" ? qsTr("Layout: Flat") : qsTr("Layout: By Album")
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: backend.toggleUsbLayout()
+                                }
+
+                                Button {
+                                    id: exportUsbButton
+                                    objectName: "exportUsbButton"
+                                    text: qsTr("Export to USB")
+                                    highlighted: true
+                                    enabled: backend.usbEntries.length > 0 && backend.usbFits && usbDestField.text.trim() !== "" && !backend.busy
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: backend.exportUsb(usbDestField.text)
+                                    contentItem: Label {
+                                        text: exportUsbButton.text
+                                        font: exportUsbButton.font
+                                        color: exportUsbButton.enabled ? theme.accentForeground : win.mutedCol
+                                        horizontalAlignment: Text.AlignHCenter
+                                        verticalAlignment: Text.AlignVCenter
+                                    }
+                                }
+                            }
+
+                            Label {
+                                visible: backend.targetMedia === "usb" && backend.usbEntries.length > 0
+                                text: qsTr("Total: %1 MB").arg(backend.usbTotalMb.toFixed(1))
+                                      + (backend.usbFits ? " [OK]" : " [EXCEEDS]")
+                                font.pixelSize: 12
+                                font.bold: true
+                                color: backend.usbFits ? (theme.colors.green || theme.foreground) : (theme.colors.red || theme.accent)
+                            }
+
+                            Rectangle {
+                                visible: backend.targetMedia === "usb"
+                                Layout.fillWidth: true
+                                Layout.fillHeight: true
+                                radius: Math.max(4, theme.radius)
+                                color: win.surfaceBg
+                                border.color: win.borderCol
+                                border.width: 1
+
+                                ListView {
+                                    id: usbList
+                                    objectName: "usbList"
+                                    anchors.fill: parent
+                                    clip: true
+                                    model: backend.usbEntries
+                                    delegate: Rectangle {
+                                        required property var modelData
+                                        width: ListView.view.width
+                                        height: 40
+                                        color: "transparent"
+
+                                        RowLayout {
+                                            anchors.fill: parent
+                                            anchors.leftMargin: 16
+                                            anchors.rightMargin: 16
+                                            spacing: 12
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: modelData.dest
+                                                elide: Text.ElideRight
+                                            }
+                                            Label {
+                                                text: modelData.sizeMb
+                                                color: win.mutedCol
+                                                font.pixelSize: 12
+                                            }
+                                        }
+                                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.borderCol; opacity: 0.25 }
+                                    }
+                                }
+
+                                Label {
+                                    anchors.centerIn: parent
+                                    visible: usbList.count === 0
+                                    text: qsTr("Open an audio folder to organize for USB pendrive")
+                                    color: win.mutedCol
+                                }
+                            }
                         }
                     }
 
@@ -749,7 +869,7 @@ ApplicationWindow {
                                     Layout.fillWidth: true
                                     placeholderText: qsTr("Audio or playlist URL (https://...)")
                                     enabled: !backend.downloadActive
-                                    onAccepted: backend.probeDownload(text)
+                                    onAccepted: backend.probeDownload(text, downloadDestField.text)
                                 }
 
                                 Button {
@@ -760,7 +880,7 @@ ApplicationWindow {
                                     enabled: downloadUrlField.text.trim() !== "" && !backend.busy && !backend.downloadActive
                                     Material.roundedScale: theme.radius
                                     focusPolicy: Qt.NoFocus
-                                    onClicked: backend.probeDownload(downloadUrlField.text)
+                                    onClicked: backend.probeDownload(downloadUrlField.text, downloadDestField.text)
                                     contentItem: Label {
                                         text: probeButton.text
                                         font: probeButton.font
@@ -792,6 +912,15 @@ ApplicationWindow {
                                     Material.roundedScale: theme.radius
                                     focusPolicy: Qt.NoFocus
                                     onClicked: backend.cycleDownloadFormat()
+                                }
+
+                                CheckBox {
+                                    objectName: "forceRedownloadCheck"
+                                    text: qsTr("Re-download anyway")
+                                    checked: backend.forceRedownload
+                                    enabled: !backend.downloadActive
+                                    focusPolicy: Qt.NoFocus
+                                    onToggled: backend.toggleForceRedownload()
                                 }
 
                                 Button {

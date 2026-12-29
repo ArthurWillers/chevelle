@@ -34,6 +34,7 @@ int main(int argc, char *argv[]) {
 
     Theme theme;
     Backend backend;
+    QObject::connect(&app, &QCoreApplication::aboutToQuit, &backend, &Backend::shutdownProcesses);
 
     QQmlApplicationEngine engine;
     QObject::connect(&translator, &Translator::changed, &engine, &QQmlEngine::retranslate);

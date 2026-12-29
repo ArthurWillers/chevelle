@@ -50,6 +50,31 @@ Backend::Backend(QObject *parent)
       m_hasYtDlp(!QStandardPaths::findExecutable(QStringLiteral("yt-dlp")).isEmpty()),
       m_downloadDest(QDir::home().filePath(QStringLiteral("Music"))) {}
 
+Backend::~Backend() {
+    shutdownProcesses();
+}
+
+void Backend::trackProcess(QProcess *proc) {
+    m_activeProcesses.append(proc);
+    connect(proc, &QObject::destroyed, this, [this, proc] { m_activeProcesses.removeAll(proc); });
+}
+
+void Backend::shutdownProcesses() {
+    const auto procs = m_activeProcesses;
+    for (const QPointer<QProcess> &proc : procs) {
+        if (!proc || proc->state() == QProcess::NotRunning)
+            continue;
+        proc->terminate();
+        if (!proc->waitForFinished(300)) {
+            proc->kill();
+            proc->waitForFinished(300);
+        }
+    }
+    m_activeProcesses.clear();
+    m_downloadProcess.clear();
+    m_downloadActive = false;
+}
+
 QString Backend::resolveCoreBinary() const {
     const QString envBin = qEnvironmentVariable("CHEVELLE_CORE_BIN");
     if (!envBin.isEmpty() && QFileInfo::exists(envBin))
@@ -97,12 +122,12 @@ bool Backend::allDownloadItemsSelected() const {
 void Backend::runCoreJson(const QStringList &args,
                           std::function<void(const QJsonDocument &, const QString &)> onDone) {
     auto *proc = new QProcess(this);
-    auto locker = std::make_shared<QEventLoopLocker>();
+    trackProcess(proc);
     ++m_runningJobs;
     emit stateChanged();
 
     connect(proc, &QProcess::finished, this,
-            [this, proc, locker, onDone = std::move(onDone)](int exitCode, QProcess::ExitStatus status) mutable {
+            [this, proc, onDone = std::move(onDone)](int exitCode, QProcess::ExitStatus status) mutable {
                 --m_runningJobs;
                 const QByteArray out = proc->readAllStandardOutput();
                 const QByteArray err = proc->readAllStandardError();
@@ -124,7 +149,7 @@ void Backend::runCoreJson(const QStringList &args,
                 emit stateChanged();
             });
 
-    connect(proc, &QProcess::errorOccurred, this, [this, proc, locker, onDone](QProcess::ProcessError) mutable {
+    connect(proc, &QProcess::errorOccurred, this, [this, proc, onDone](QProcess::ProcessError) mutable {
         if (proc->state() == QProcess::NotRunning && m_runningJobs > 0) {
             --m_runningJobs;
             const QString msg = proc->errorString();
@@ -185,6 +210,7 @@ void Backend::openFolder(const QString &path) {
                     m_tracks = list;
                     m_statusMessage = QStringLiteral("Loaded %1 track(s)").arg(m_tracks.size());
                     planDiscs();
+                    planUsb();
                 });
 }
 
@@ -417,11 +443,13 @@ void Backend::toggleSplitMode() {
     planDiscs();
 }
 
-void Backend::probeDownload(const QString &url) {
+void Backend::probeDownload(const QString &url, const QString &destDir) {
     const QString cleaned = url.trimmed();
     if (cleaned.isEmpty())
         return;
 
+    const QString targetDir = destDir.trimmed().isEmpty() ? m_downloadDest : destDir.trimmed();
+    m_downloadDest = targetDir;
     m_downloadError.clear();
     m_downloadDoneDir.clear();
     m_downloadItems.clear();
@@ -434,7 +462,7 @@ void Backend::probeDownload(const QString &url) {
     m_statusMessage = QStringLiteral("Loading playlist metadata via yt-dlp...");
     emit stateChanged();
 
-    runCoreJson({QStringLiteral("download-probe"), cleaned, QStringLiteral("--json")},
+    runCoreJson({QStringLiteral("download-probe"), cleaned, QStringLiteral("--dest"), targetDir, QStringLiteral("--json")},
                 [this](const QJsonDocument &doc, const QString &err) {
                     if (!err.isEmpty()) {
                         m_downloadError = err;
@@ -444,25 +472,37 @@ void Backend::probeDownload(const QString &url) {
                     const QJsonObject obj = doc.object();
                     m_downloadTitle = obj.value(QStringLiteral("title")).toString();
                     QVariantList items;
+                    int alreadyCount = 0;
                     for (const QJsonValue &v : obj.value(QStringLiteral("items")).toArray()) {
                         const QJsonObject it = v.toObject();
+                        const bool already = it.value(QStringLiteral("already_downloaded")).toBool();
+                        if (already)
+                            ++alreadyCount;
                         QVariantMap row;
                         row[QStringLiteral("index")] = it.value(QStringLiteral("index")).toInt();
                         row[QStringLiteral("title")] = it.value(QStringLiteral("title")).toString();
                         const QJsonValue dur = it.value(QStringLiteral("duration_seconds"));
                         row[QStringLiteral("duration")] =
                             dur.isDouble() ? formatDuration(dur.toDouble()) : QStringLiteral("--:--");
-                        row[QStringLiteral("selected")] = true;
-                        row[QStringLiteral("progress")] = 0.0;
-                        row[QStringLiteral("status")] = QStringLiteral("queued");
-                        row[QStringLiteral("statusLabel")] = QStringLiteral("Queued");
+                        row[QStringLiteral("alreadyDownloaded")] = already;
+                        row[QStringLiteral("selected")] = !already;
+                        row[QStringLiteral("progress")] = already ? 100.0 : 0.0;
+                        row[QStringLiteral("status")] = already ? QStringLiteral("skipped") : QStringLiteral("queued");
+                        row[QStringLiteral("statusLabel")] = already ? QStringLiteral("Downloaded") : QStringLiteral("Queued");
                         items.append(row);
                     }
                     m_downloadItems = items;
                     m_downloadTotalItems = items.size();
-                    m_statusMessage = QStringLiteral("Loaded %1 track(s) from %2")
-                                          .arg(m_downloadItems.size())
-                                          .arg(m_downloadTitle);
+                    if (alreadyCount > 0) {
+                        m_statusMessage = QStringLiteral("Loaded %1 track(s) (%2 already downloaded) from %3")
+                                              .arg(m_downloadItems.size())
+                                              .arg(alreadyCount)
+                                              .arg(m_downloadTitle);
+                    } else {
+                        m_statusMessage = QStringLiteral("Loaded %1 track(s) from %2")
+                                              .arg(m_downloadItems.size())
+                                              .arg(m_downloadTitle);
+                    }
                 });
 }
 
@@ -493,11 +533,16 @@ void Backend::selectAllDownloadItems(bool selected) {
 
 void Backend::cycleDownloadFormat() {
     static const QStringList formats = {
-        QStringLiteral("flac"), QStringLiteral("mp3"), QStringLiteral("opus"),
+        QStringLiteral("mp3"), QStringLiteral("flac"), QStringLiteral("opus"),
         QStringLiteral("m4a"), QStringLiteral("wav")
     };
     const int idx = formats.indexOf(m_downloadFormat);
     m_downloadFormat = formats[(idx + 1) % formats.size()];
+    emit stateChanged();
+}
+
+void Backend::toggleForceRedownload() {
+    m_forceRedownload = !m_forceRedownload;
     emit stateChanged();
 }
 
@@ -594,8 +639,8 @@ void Backend::startDownload(const QString &url, const QString &destDir) {
     m_statusMessage = QStringLiteral("Downloading %1 track(s) (%2)...").arg(selected.size()).arg(m_downloadFormat);
 
     auto *proc = new QProcess(this);
+    trackProcess(proc);
     m_downloadProcess = proc;
-    auto locker = std::make_shared<QEventLoopLocker>();
     ++m_runningJobs;
     emit stateChanged();
 
@@ -614,7 +659,7 @@ void Backend::startDownload(const QString &url, const QString &destDir) {
         }
     });
 
-    connect(proc, &QProcess::finished, this, [this, proc, locker, targetDir](int exitCode, QProcess::ExitStatus status) {
+    connect(proc, &QProcess::finished, this, [this, proc, targetDir](int exitCode, QProcess::ExitStatus status) {
         if (!m_downloadStdoutBuf.trimmed().isEmpty()) {
             const QJsonDocument doc = QJsonDocument::fromJson(m_downloadStdoutBuf.trimmed());
             if (doc.isObject())
@@ -644,7 +689,7 @@ void Backend::startDownload(const QString &url, const QString &destDir) {
         emit stateChanged();
     });
 
-    connect(proc, &QProcess::errorOccurred, this, [this, proc, locker](QProcess::ProcessError) {
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
         if (proc->state() == QProcess::NotRunning && m_downloadActive) {
             --m_runningJobs;
             m_downloadActive = false;
@@ -656,14 +701,17 @@ void Backend::startDownload(const QString &url, const QString &destDir) {
         }
     });
 
-    const QStringList args = {
+    QStringList args = {
         QStringLiteral("download"), cleaned,
         QStringLiteral("--dest"), targetDir,
         QStringLiteral("--format"), m_downloadFormat,
         QStringLiteral("--items"), selected.join(QChar(',')),
-        QStringLiteral("--skip-existing"),
         QStringLiteral("--progress-json")
     };
+    if (m_forceRedownload)
+        args << QStringLiteral("--force-redownload");
+    else
+        args << QStringLiteral("--skip-existing");
     proc->start(m_coreBinary, args);
 }
 
@@ -671,11 +719,89 @@ void Backend::cancelDownload() {
     if (m_downloadProcess && m_downloadProcess->state() != QProcess::NotRunning) {
         m_statusMessage = QStringLiteral("Cancelling download...");
         emit stateChanged();
-        m_downloadProcess->kill();
+        m_downloadProcess->terminate();
+        if (!m_downloadProcess->waitForFinished(300))
+            m_downloadProcess->kill();
     }
 }
 
 void Backend::openDownloadedInCollection() {
     if (!m_downloadDoneDir.isEmpty())
         openFolder(m_downloadDoneDir);
+}
+
+void Backend::toggleTargetMedia() {
+    m_targetMedia = (m_targetMedia == QLatin1String("cd")) ? QStringLiteral("usb") : QStringLiteral("cd");
+    emit stateChanged();
+    if (m_targetMedia == QLatin1String("usb"))
+        planUsb();
+}
+
+void Backend::cycleUsbCapacity() {
+    static const QStringList caps = {
+        QStringLiteral("4gb"), QStringLiteral("8gb"), QStringLiteral("16gb"),
+        QStringLiteral("32gb"), QStringLiteral("unlimited")
+    };
+    const int idx = caps.indexOf(m_usbCapacity);
+    m_usbCapacity = caps[(idx + 1) % caps.size()];
+    emit stateChanged();
+    planUsb();
+}
+
+void Backend::toggleUsbLayout() {
+    m_usbLayout = (m_usbLayout == QLatin1String("flat")) ? QStringLiteral("by-album") : QStringLiteral("flat");
+    emit stateChanged();
+    planUsb();
+}
+
+void Backend::planUsb() {
+    if (m_folderPath.isEmpty())
+        return;
+
+    runCoreJson({QStringLiteral("plan-usb"), m_folderPath, QStringLiteral("--capacity"), m_usbCapacity,
+                 QStringLiteral("--layout"), m_usbLayout, QStringLiteral("--json")},
+                [this](const QJsonDocument &doc, const QString &err) {
+                    if (!err.isEmpty()) {
+                        m_statusMessage = err;
+                        m_usbEntries.clear();
+                        return;
+                    }
+                    const QJsonObject obj = doc.object();
+                    m_usbTotalMb = obj.value(QStringLiteral("total_mb")).toDouble();
+                    m_usbFits = obj.value(QStringLiteral("fits")).toBool(true);
+                    QVariantList entries;
+                    for (const QJsonValue &v : obj.value(QStringLiteral("entries")).toArray()) {
+                        const QJsonObject e = v.toObject();
+                        QVariantMap row;
+                        row[QStringLiteral("dest")] = e.value(QStringLiteral("relative_dest")).toString();
+                        row[QStringLiteral("sizeMb")] =
+                            QString::number(e.value(QStringLiteral("size_bytes")).toDouble() / (1024.0 * 1024.0), 'f', 1) + QStringLiteral(" MB");
+                        entries.append(row);
+                    }
+                    m_usbEntries = entries;
+                });
+}
+
+void Backend::exportUsb(const QString &destDir) {
+    const QString target = destDir.trimmed();
+    if (m_folderPath.isEmpty() || target.isEmpty())
+        return;
+
+    m_usbDest = target;
+    m_statusMessage = QStringLiteral("Exporting tracks to USB folder %1...").arg(target);
+    emit stateChanged();
+
+    runCoreJson({QStringLiteral("export-usb"), m_folderPath, QStringLiteral("--dest"), target,
+                 QStringLiteral("--capacity"), m_usbCapacity, QStringLiteral("--layout"), m_usbLayout,
+                 QStringLiteral("--confirm"), QStringLiteral("--json")},
+                [this](const QJsonDocument &doc, const QString &err) {
+                    if (!err.isEmpty()) {
+                        m_statusMessage = err;
+                        return;
+                    }
+                    const QJsonObject obj = doc.object();
+                    m_statusMessage = QStringLiteral("Exported %1 track(s) to %2")
+                                          .arg(obj.value(QStringLiteral("copied_files")).toInt())
+                                          .arg(obj.value(QStringLiteral("dest_dir")).toString());
+                });
 }

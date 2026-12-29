@@ -194,12 +194,18 @@ private slots:
                       "    echo '{\"restored_files\":1,\"backup_path\":\"/tmp/backup.json\"}'\n"
                       "    ;;\n"
                       "  download-probe)\n"
-                      "    echo '{\"url\":\"https://example.com/pl\",\"is_playlist\":true,\"title\":\"Demo Playlist\",\"uploader\":\"Band\",\"item_count\":2,\"total_duration_seconds\":300.0,\"items\":[{\"index\":1,\"id\":\"1\",\"title\":\"First\",\"duration_seconds\":120.0},{\"index\":2,\"id\":\"2\",\"title\":\"Second\",\"duration_seconds\":180.0}]}'\n"
+                      "    echo '{\"url\":\"https://example.com/pl\",\"is_playlist\":true,\"title\":\"Demo Playlist\",\"uploader\":\"Band\",\"item_count\":2,\"total_duration_seconds\":300.0,\"items\":[{\"index\":1,\"id\":\"1\",\"title\":\"First\",\"duration_seconds\":120.0,\"already_downloaded\":false},{\"index\":2,\"id\":\"2\",\"title\":\"Second\",\"duration_seconds\":180.0,\"already_downloaded\":true}]}'\n"
                       "    ;;\n"
                       "  download)\n"
                       "    echo '{\"type\":\"progress\",\"item_index\":1,\"playlist_index\":1,\"total_items\":1,\"status\":\"downloading\",\"item_percent\":50.0,\"overall_percent\":50.0,\"speed\":\"2.0MiB/s\",\"eta\":\"00:02\",\"title\":\"First\",\"message\":\"\",\"completed\":false,\"error\":null}'\n"
                       "    echo '{\"type\":\"progress\",\"item_index\":1,\"playlist_index\":1,\"total_items\":1,\"status\":\"completed\",\"item_percent\":100.0,\"overall_percent\":100.0,\"speed\":null,\"eta\":null,\"title\":\"First\",\"message\":\"\",\"completed\":false,\"error\":null}'\n"
-                      "    echo '{\"type\":\"summary\",\"url\":\"https://example.com/pl\",\"dest_dir\":\"/tmp/dl\",\"format\":\"flac\",\"downloaded_files\":[\"/tmp/dl/01 - First.flac\"]}'\n"
+                      "    echo '{\"type\":\"summary\",\"url\":\"https://example.com/pl\",\"dest_dir\":\"/tmp/dl\",\"format\":\"mp3\",\"downloaded_files\":[\"/tmp/dl/01 - First.mp3\"]}'\n"
+                      "    ;;\n"
+                      "  plan-usb)\n"
+                      "    echo '{\"capacity\":\"8gb\",\"capacity_bytes\":8589934592,\"layout\":\"flat\",\"total_tracks\":1,\"total_bytes\":1048576,\"total_mb\":1.0,\"fits\":true,\"entries\":[{\"source_path\":\"/tmp/01.mp3\",\"relative_dest\":\"01_First.mp3\",\"size_bytes\":1048576,\"title\":\"First\"}]}'\n"
+                      "    ;;\n"
+                      "  export-usb)\n"
+                      "    echo '{\"dest_dir\":\"/tmp/usb\",\"copied_files\":1,\"total_bytes\":1048576}'\n"
                       "    ;;\n"
                       "esac\n"));
         QFile::setPermissions(fakeCore, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
@@ -226,20 +232,26 @@ private slots:
         backend.undoTags();
         QTRY_VERIFY(!backend.canUndoTags());
 
+        // Default download format must be mp3
+        QCOMPARE(backend.downloadFormat(), QString("mp3"));
+
         // Probe-first enforcement: cannot start download before listing tracks
         QVERIFY(!backend.canStartDownload());
 
-        backend.probeDownload("https://example.com/pl");
+        backend.probeDownload("https://example.com/pl", "/tmp/dl");
         QTRY_COMPARE(backend.downloadItems().size(), 2);
         QCOMPARE(backend.downloadTitle(), QString("Demo Playlist"));
-        QVERIFY(backend.allDownloadItemsSelected());
+        // Item 2 is already_downloaded -> unchecked by default, item 1 selected
+        QCOMPARE(backend.downloadSelectedCount(), 1);
         QVERIFY(backend.canStartDownload());
+        QCOMPARE(backend.downloadItems().at(1).toMap().value("statusLabel").toString(), QString("Downloaded"));
 
         backend.selectAllDownloadItems(false);
         QCOMPARE(backend.downloadSelectedCount(), 0);
         QVERIFY(!backend.canStartDownload());
         backend.selectAllDownloadItems(true);
         QCOMPARE(backend.downloadSelectedCount(), 2);
+        QVERIFY(backend.allDownloadItemsSelected());
 
         backend.toggleDownloadItem(2);
         QVERIFY(!backend.downloadItems().at(1).toMap().value("selected").toBool());
@@ -249,6 +261,14 @@ private slots:
         QTRY_COMPARE(backend.downloadDoneDir(), QString("/tmp/dl"));
         QCOMPARE(backend.downloadOverallPercent(), 100.0);
         QCOMPARE(backend.downloadItems().at(0).toMap().value("status").toString(), QString("completed"));
+
+        // USB Pendrive mode
+        backend.toggleTargetMedia();
+        QCOMPARE(backend.targetMedia(), QString("usb"));
+        QTRY_COMPARE(backend.usbEntries().size(), 1);
+        QVERIFY(backend.usbFits());
+        backend.exportUsb("/tmp/usb");
+        QTRY_VERIFY(backend.statusMessage().contains("Exported 1"));
     }
 
     void themeFallsBack() {

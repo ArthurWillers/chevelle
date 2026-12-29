@@ -43,6 +43,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString downloadTitle READ downloadTitle NOTIFY stateChanged)
     Q_PROPERTY(QString downloadFormat READ downloadFormat NOTIFY stateChanged)
     Q_PROPERTY(QString downloadDest READ downloadDest NOTIFY stateChanged)
+    Q_PROPERTY(bool forceRedownload READ forceRedownload NOTIFY stateChanged)
     Q_PROPERTY(QVariantList downloadItems READ downloadItems NOTIFY stateChanged)
     Q_PROPERTY(int downloadSelectedCount READ downloadSelectedCount NOTIFY stateChanged)
     Q_PROPERTY(bool allDownloadItemsSelected READ allDownloadItemsSelected NOTIFY stateChanged)
@@ -56,8 +57,18 @@ class Backend : public QObject {
     Q_PROPERTY(QString downloadDoneDir READ downloadDoneDir NOTIFY stateChanged)
     Q_PROPERTY(QString downloadError READ downloadError NOTIFY stateChanged)
 
+    // USB Pendrive organization state (inside Discs section)
+    Q_PROPERTY(QString targetMedia READ targetMedia NOTIFY stateChanged)
+    Q_PROPERTY(QString usbCapacity READ usbCapacity NOTIFY stateChanged)
+    Q_PROPERTY(QString usbLayout READ usbLayout NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList usbEntries READ usbEntries NOTIFY stateChanged)
+    Q_PROPERTY(double usbTotalMb READ usbTotalMb NOTIFY stateChanged)
+    Q_PROPERTY(bool usbFits READ usbFits NOTIFY stateChanged)
+    Q_PROPERTY(QString usbDest READ usbDest NOTIFY stateChanged)
+
 public:
     explicit Backend(QObject *parent = nullptr);
+    ~Backend() override;
 
     QString folderPath() const { return m_folderPath; }
     bool busy() const { return m_runningJobs > 0; }
@@ -88,6 +99,7 @@ public:
     QString downloadTitle() const { return m_downloadTitle; }
     QString downloadFormat() const { return m_downloadFormat; }
     QString downloadDest() const { return m_downloadDest; }
+    bool forceRedownload() const { return m_forceRedownload; }
     QVariantList downloadItems() const { return m_downloadItems; }
     int downloadSelectedCount() const;
     bool allDownloadItemsSelected() const;
@@ -101,6 +113,14 @@ public:
     QString downloadDoneDir() const { return m_downloadDoneDir; }
     QString downloadError() const { return m_downloadError; }
 
+    QString targetMedia() const { return m_targetMedia; }
+    QString usbCapacity() const { return m_usbCapacity; }
+    QString usbLayout() const { return m_usbLayout; }
+    QVariantList usbEntries() const { return m_usbEntries; }
+    double usbTotalMb() const { return m_usbTotalMb; }
+    bool usbFits() const { return m_usbFits; }
+    QString usbDest() const { return m_usbDest; }
+
     void setCoreBinary(const QString &binaryPath) { m_coreBinary = binaryPath; }
     QString coreBinary() const { return m_coreBinary; }
 
@@ -111,13 +131,19 @@ public:
     Q_INVOKABLE void applyTags();
     Q_INVOKABLE void undoTags();
     Q_INVOKABLE void toggleSplitMode();
-    Q_INVOKABLE void probeDownload(const QString &url);
+    Q_INVOKABLE void probeDownload(const QString &url, const QString &destDir = QString());
     Q_INVOKABLE void toggleDownloadItem(int index);
     Q_INVOKABLE void selectAllDownloadItems(bool selected);
     Q_INVOKABLE void cycleDownloadFormat();
+    Q_INVOKABLE void toggleForceRedownload();
     Q_INVOKABLE void startDownload(const QString &url, const QString &destDir);
     Q_INVOKABLE void cancelDownload();
     Q_INVOKABLE void openDownloadedInCollection();
+    Q_INVOKABLE void toggleTargetMedia();
+    Q_INVOKABLE void cycleUsbCapacity();
+    Q_INVOKABLE void toggleUsbLayout();
+    Q_INVOKABLE void exportUsb(const QString &destDir);
+    Q_INVOKABLE void shutdownProcesses();
 
 signals:
     void stateChanged();
@@ -126,8 +152,10 @@ private:
     QString resolveCoreBinary() const;
     void runCoreJson(const QStringList &args, std::function<void(const QJsonDocument &, const QString &)> onDone);
     void planDiscs();
+    void planUsb();
     void handleIdentifyResult(const QJsonDocument &doc, const QString &error);
     void handleDownloadProgressEvent(const QJsonObject &obj);
+    void trackProcess(QProcess *proc);
 
     QString m_coreBinary;
     QTemporaryDir m_tempDir;
@@ -159,8 +187,9 @@ private:
     QString m_lastBackupPath;
 
     QString m_downloadTitle;
-    QString m_downloadFormat = QStringLiteral("flac");
+    QString m_downloadFormat = QStringLiteral("mp3");
     QString m_downloadDest;
+    bool m_forceRedownload = false;
     QVariantList m_downloadItems;
     bool m_downloadActive = false;
     double m_downloadOverallPercent = 0.0;
@@ -171,5 +200,14 @@ private:
     QString m_downloadDoneDir;
     QString m_downloadError;
     QPointer<QProcess> m_downloadProcess;
+    QList<QPointer<QProcess>> m_activeProcesses;
     QByteArray m_downloadStdoutBuf;
+
+    QString m_targetMedia = QStringLiteral("cd");
+    QString m_usbCapacity = QStringLiteral("8gb");
+    QString m_usbLayout = QStringLiteral("flat");
+    QVariantList m_usbEntries;
+    double m_usbTotalMb = 0.0;
+    bool m_usbFits = true;
+    QString m_usbDest;
 };
