@@ -11,14 +11,90 @@ use crate::cli::Cli;
 use crate::core::burner::{BurnOptions, BurnPhase, BurnStatus, Burner, DriveInfo, disc_wav_paths};
 use crate::core::converter::{ConversionStatus, Converter};
 use crate::core::downloader::{
-    AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader, ProbeResult,
-    resolve_download_dir,
+    AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader, ItemDownloadStatus,
+    ProbeResult, resolve_download_dir,
 };
 use crate::core::metadata::tagger::{describe_cover_bytes, read_embedded_cover};
 use crate::core::preferences::Preferences;
 use crate::core::splitter::{Disc, Splitter, Track, find_audio_files};
+use crate::ui::theme::UiTheme;
 
 pub const SPEED_OPTIONS: &[u32] = &[1, 2, 4, 8, 12, 16, 24, 32, 48];
+
+/// Unified top-level sections matching `chevelle-desktop` (1..4).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActiveSection {
+    Collection,
+    Tagging,
+    Discs,
+    Download,
+}
+
+/// Detected availability of external CLI dependencies shown in sidebar footer.
+#[derive(Debug, Clone, Copy)]
+pub struct ToolStatus {
+    pub ffmpeg: bool,
+    pub wodim: bool,
+    pub fpcalc: bool,
+    pub ytdlp: bool,
+}
+
+impl ToolStatus {
+    pub fn detect() -> Self {
+        Self {
+            ffmpeg: which::which("ffmpeg").is_ok(),
+            wodim: which::which("wodim").is_ok(),
+            fpcalc: which::which("fpcalc").is_ok(),
+            ytdlp: which::which("yt-dlp").is_ok(),
+        }
+    }
+}
+
+/// Per-track download progress shown inside the Download view.
+#[derive(Debug, Clone)]
+pub struct DownloadItemProgress {
+    pub status: ItemDownloadStatus,
+    pub percent: f64,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub error: Option<String>,
+}
+
+impl Default for DownloadItemProgress {
+    fn default() -> Self {
+        Self {
+            status: ItemDownloadStatus::Queued,
+            percent: 0.0,
+            speed: None,
+            eta: None,
+            error: None,
+        }
+    }
+}
+
+/// State for the unified `4` Download section (probe first -> select -> per-track & overall progress).
+#[derive(Debug, Clone)]
+pub struct DownloadPaneState {
+    pub url: String,
+    pub editing_url: bool,
+    pub dest_dir: PathBuf,
+    pub format: AudioFormat,
+    pub quality: AudioQuality,
+    pub skip_existing: bool,
+    pub probing: bool,
+    pub probe: Option<ProbeResult>,
+    pub selected_items: HashSet<usize>,
+    pub item_progress: HashMap<usize, DownloadItemProgress>,
+    pub item_cursor: usize,
+    pub downloading: bool,
+    pub overall_percent: f64,
+    pub current_item: usize,
+    pub total_items: usize,
+    pub speed: Option<String>,
+    pub eta: Option<String>,
+    pub finished_dir: Option<PathBuf>,
+    pub error: Option<String>,
+}
 
 /// Active focus pane on the main dashboard.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -165,7 +241,10 @@ pub enum BgEvent {
 /// Main TUI application state.
 pub struct App {
     pub should_quit: bool,
+    pub section: ActiveSection,
     pub focus: FocusPane,
+    pub theme: UiTheme,
+    pub tools: ToolStatus,
     pub prefs: Preferences,
     pub splitter: Splitter,
 
@@ -181,6 +260,9 @@ pub struct App {
     pub preview_scroll: usize,
     pub disc_states: HashMap<usize, DiscBurnState>,
     pub failed_disc_id: Option<usize>,
+
+    // Unified Download section state (Section 4)
+    pub download: DownloadPaneState,
 
     // Detected optical drives
     pub detected_drives: Vec<DriveInfo>,
@@ -203,6 +285,7 @@ pub struct App {
     active_cancel: Option<watch::Sender<bool>>,
 
     // Recorded layout rects for mouse hit-testing
+    pub sidebar_rects: Vec<(Rect, ActiveSection)>,
     pub browser_rect: Rect,
     pub preview_rect: Rect,
     pub button_rects: Vec<(Rect, ActionButton)>,
@@ -243,9 +326,21 @@ impl App {
 
         let (bg_tx, bg_rx) = mpsc::unbounded_channel();
 
+        let dl_dest = resolve_download_dir(
+            None,
+            prefs.download_dir.as_deref(),
+            prefs.source_path.as_deref(),
+        );
+        let dl_format = prefs.download_format;
+        let dl_quality = prefs.download_quality;
+        let dl_skip = prefs.download_skip_existing;
+
         let mut app = Self {
             should_quit: false,
+            section: ActiveSection::Collection,
             focus: FocusPane::Browser,
+            theme: UiTheme::load(),
+            tools: ToolStatus::detect(),
             prefs,
             splitter: Splitter::default(),
             current_dir: initial_dir.clone(),
@@ -257,6 +352,27 @@ impl App {
             preview_scroll: 0,
             disc_states: HashMap::new(),
             failed_disc_id: None,
+            download: DownloadPaneState {
+                url: String::new(),
+                editing_url: false,
+                dest_dir: dl_dest,
+                format: dl_format,
+                quality: dl_quality,
+                skip_existing: dl_skip,
+                probing: false,
+                probe: None,
+                selected_items: HashSet::new(),
+                item_progress: HashMap::new(),
+                item_cursor: 0,
+                downloading: false,
+                overall_percent: 0.0,
+                current_item: 0,
+                total_items: 0,
+                speed: None,
+                eta: None,
+                finished_dir: None,
+                error: None,
+            },
             detected_drives: Vec::new(),
             image_picker: Picker::from_fontsize((8, 16)),
             cover_protocol: None,
@@ -265,7 +381,7 @@ impl App {
                 if outcome.migrated_from_legacy {
                     "Migrated legacy ~/.config/chevelle.json to XDG config.".to_string()
                 } else {
-                    "Ready — Select a source folder [S] and destination folder [D].".to_string()
+                    "Ready — 1 Collection · 2 Tagging · 3 Discs · 4 Download".to_string()
                 }
             }),
             status_is_error: false,
@@ -273,6 +389,7 @@ impl App {
             bg_tx,
             bg_rx,
             active_cancel: None,
+            sidebar_rects: Vec::new(),
             browser_rect: Rect::default(),
             preview_rect: Rect::default(),
             button_rects: Vec::new(),
@@ -554,94 +671,86 @@ impl App {
                     }
                 }
                 BgEvent::DownloadProbeFinished(result) => {
-                    if let Some(Modal::Download {
-                        probing,
-                        probe,
-                        selected_items,
-                        item_cursor,
-                        editing_url,
-                        status_text,
-                        logs,
-                        failed,
-                        ..
-                    }) = &mut self.modal
-                    {
-                        *probing = false;
-                        match result {
-                            Ok(res) => {
-                                *selected_items = res.items.iter().map(|i| i.index).collect();
-                                *item_cursor = 0;
-                                *editing_url = false;
-                                *failed = false;
-                                *status_text = format!(
-                                    "Found {} ({} item(s)). [Space] toggle, [F] format, [Q] quality, [D] download.",
-                                    res.title, res.item_count
-                                );
-                                logs.push(format!(
-                                    "[OK] Probed: {} ({} item(s))",
-                                    res.title, res.item_count
-                                ));
-                                *probe = Some(res);
+                    self.download.probing = false;
+                    match result {
+                        Ok(res) => {
+                            self.download.selected_items =
+                                res.items.iter().map(|i| i.index).collect();
+                            self.download.item_progress.clear();
+                            for it in &res.items {
+                                self.download
+                                    .item_progress
+                                    .insert(it.index, DownloadItemProgress::default());
                             }
-                            Err(e) => {
-                                *failed = true;
-                                *status_text = format!("Probe failed: {e}");
-                                logs.push(format!("[ERROR] {e}"));
-                                self.set_status(format!("Probe failed: {e}"), true);
-                            }
+                            self.download.item_cursor = 0;
+                            self.download.editing_url = false;
+                            self.download.error = None;
+                            self.download.finished_dir = None;
+                            self.download.overall_percent = 0.0;
+                            self.set_status(
+                                format!(
+                                    "Playlist loaded: {} ({} track(s)). [Space] toggle · [A] all/none · [D] download",
+                                    res.title, res.item_count
+                                ),
+                                false,
+                            );
+                            self.download.probe = Some(res);
+                        }
+                        Err(e) => {
+                            self.download.error = Some(e.clone());
+                            self.set_status(format!("Probe failed: {e}"), true);
                         }
                     }
                 }
                 BgEvent::DownloadUpdate(p) => {
-                    if let Some(Modal::Download {
-                        progress,
-                        status_text,
-                        logs,
-                        failed,
-                        ..
-                    }) = &mut self.modal
-                    {
-                        if p.overall_percent > 0.0 {
-                            *progress = p.overall_percent;
-                        }
-                        if !p.message.is_empty() {
-                            *status_text = p.message.clone();
-                            logs.push(p.message);
-                        }
-                        if let Some(err) = p.error {
-                            *failed = true;
-                            logs.push(format!("[ERROR] {err}"));
-                        }
+                    self.download.current_item = p.item_index;
+                    self.download.total_items = p.total_items;
+                    if p.overall_percent > 0.0 {
+                        self.download.overall_percent = p.overall_percent;
+                    }
+                    if p.speed.is_some() {
+                        self.download.speed = p.speed.clone();
+                    }
+                    if p.eta.is_some() {
+                        self.download.eta = p.eta.clone();
+                    }
+                    let entry = self
+                        .download
+                        .item_progress
+                        .entry(p.playlist_index)
+                        .or_default();
+                    entry.status = p.status;
+                    entry.percent = p.item_percent;
+                    if p.speed.is_some() {
+                        entry.speed = p.speed;
+                    }
+                    if p.eta.is_some() {
+                        entry.eta = p.eta;
+                    }
+                    if let Some(err) = p.error {
+                        entry.error = Some(err.clone());
+                        self.download.error = Some(err);
                     }
                 }
                 BgEvent::DownloadFinished(result) => {
                     self.active_cancel = None;
-                    if let Some(Modal::Download {
-                        downloading,
-                        progress,
-                        status_text,
-                        logs,
-                        finished,
-                        failed,
-                        ..
-                    }) = &mut self.modal
-                    {
-                        *downloading = false;
-                        *finished = true;
-                        match result {
-                            Ok(dir) => {
-                                *progress = 100.0;
-                                *failed = false;
-                                logs.push(format!("[OK] Saved to {}", dir.display()));
-                                *status_text = "Download complete! Press [L] to load folder into Collection, or [Esc] to close.".to_string();
-                                self.set_status(format!("Downloaded to {}", dir.display()), false);
-                            }
-                            Err(e) => {
-                                *failed = true;
-                                logs.push(format!("[ERROR] {e}"));
-                                *status_text = format!("Download failed: {e}");
-                                self.set_status(format!("Download failed: {e}"), true);
-                            }
+                    self.download.downloading = false;
+                    match result {
+                        Ok(dir) => {
+                            self.download.overall_percent = 100.0;
+                            self.download.error = None;
+                            self.download.finished_dir = Some(dir.clone());
+                            self.set_status(
+                                format!(
+                                    "Download complete ({}) — press [L] to open in Collection.",
+                                    dir.display()
+                                ),
+                                false,
+                            );
+                        }
+                        Err(e) => {
+                            self.download.error = Some(e.clone());
+                            self.set_status(format!("Download failed: {e}"), true);
                         }
                     }
                 }
@@ -821,6 +930,182 @@ impl App {
             return;
         }
 
+        // URL input mode inside section 4 (Download)
+        if self.section == ActiveSection::Download && self.download.editing_url {
+            match key.code {
+                KeyCode::Esc => {
+                    self.download.editing_url = false;
+                }
+                KeyCode::Enter => {
+                    let trimmed = self.download.url.trim().to_string();
+                    self.download.editing_url = false;
+                    if !trimmed.is_empty() && !self.download.probing {
+                        self.download.url = trimmed.clone();
+                        self.download.probing = true;
+                        self.download.error = None;
+                        self.set_status("Loading playlist metadata with yt-dlp...", false);
+                        self.spawn_download_probe(trimmed);
+                    }
+                }
+                KeyCode::Backspace => {
+                    self.download.url.pop();
+                }
+                KeyCode::Char(c) => {
+                    self.download.url.push(c);
+                }
+                _ => {}
+            }
+            return;
+        }
+
+        // Unified section switching (1..4) matching chevelle-desktop
+        match key.code {
+            KeyCode::Char('1') => {
+                self.section = ActiveSection::Collection;
+                return;
+            }
+            KeyCode::Char('2') => {
+                self.section = ActiveSection::Tagging;
+                return;
+            }
+            KeyCode::Char('3') => {
+                self.section = ActiveSection::Discs;
+                return;
+            }
+            KeyCode::Char('4') => {
+                self.section = ActiveSection::Download;
+                if self.download.url.is_empty() && self.download.probe.is_none() {
+                    self.download.editing_url = true;
+                }
+                return;
+            }
+            KeyCode::Char('t') | KeyCode::Char('T') => {
+                self.theme.reload();
+                self.set_status(format!("Theme reloaded: {}", self.theme.label()), false);
+                return;
+            }
+            _ => {}
+        }
+
+        // Section 4 (Download) dedicated shortcuts
+        if self.section == ActiveSection::Download {
+            match key.code {
+                KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
+                KeyCode::Char('u') | KeyCode::Char('U') if !self.download.downloading => {
+                    self.download.editing_url = true;
+                }
+                KeyCode::Char('p') | KeyCode::Char('P')
+                    if !self.download.downloading && !self.download.probing =>
+                {
+                    let trimmed = self.download.url.trim().to_string();
+                    if !trimmed.is_empty() {
+                        self.download.probing = true;
+                        self.download.error = None;
+                        self.set_status("Loading playlist metadata with yt-dlp...", false);
+                        self.spawn_download_probe(trimmed);
+                    }
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.download.item_cursor = self.download.item_cursor.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    if let Some(ref p) = self.download.probe
+                        && !p.items.is_empty()
+                        && self.download.item_cursor + 1 < p.items.len()
+                    {
+                        self.download.item_cursor += 1;
+                    }
+                }
+                KeyCode::Char(' ') if !self.download.downloading => {
+                    if let Some(ref p) = self.download.probe
+                        && let Some(item) = p.items.get(self.download.item_cursor)
+                        && !self.download.selected_items.remove(&item.index)
+                    {
+                        self.download.selected_items.insert(item.index);
+                    }
+                }
+                KeyCode::Char('a') | KeyCode::Char('A') if !self.download.downloading => {
+                    if let Some(ref p) = self.download.probe {
+                        if self.download.selected_items.len() == p.items.len() {
+                            self.download.selected_items.clear();
+                        } else {
+                            self.download.selected_items =
+                                p.items.iter().map(|i| i.index).collect();
+                        }
+                    }
+                }
+                KeyCode::Char('f') | KeyCode::Char('F') if !self.download.downloading => {
+                    self.download.format = self.download.format.next();
+                }
+                KeyCode::Char('x') | KeyCode::Char('X') if !self.download.downloading => {
+                    self.download.quality = self.download.quality.next();
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') if !self.download.downloading => {
+                    self.download.skip_existing = !self.download.skip_existing;
+                }
+                KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Esc
+                    if self.download.downloading =>
+                {
+                    self.cancel_active_worker();
+                    self.set_status("Cancelling download...", false);
+                }
+                KeyCode::Char('l') | KeyCode::Char('L') => {
+                    if let Some(dir) = self.download.finished_dir.clone() {
+                        self.set_source_dir(dir);
+                        self.section = ActiveSection::Collection;
+                    }
+                }
+                KeyCode::Char('d') | KeyCode::Char('D')
+                    if !self.download.downloading && !self.download.probing =>
+                {
+                    let Some(ref p) = self.download.probe else {
+                        self.set_status(
+                            "Load playlist first ([U] URL + [Enter]) before downloading.",
+                            true,
+                        );
+                        return;
+                    };
+                    let indices: Vec<usize> = p
+                        .items
+                        .iter()
+                        .filter(|i| self.download.selected_items.contains(&i.index))
+                        .map(|i| i.index)
+                        .collect();
+                    if indices.is_empty() {
+                        self.set_status("Select at least one track before downloading.", true);
+                        return;
+                    }
+                    self.download.downloading = true;
+                    self.download.finished_dir = None;
+                    self.download.error = None;
+                    self.download.overall_percent = 0.0;
+                    self.download.current_item = 0;
+                    self.download.total_items = indices.len();
+                    for &idx in &indices {
+                        self.download
+                            .item_progress
+                            .insert(idx, DownloadItemProgress::default());
+                    }
+                    self.set_status(
+                        format!(
+                            "Downloading {} track(s) ({})...",
+                            indices.len(),
+                            self.download.format.as_str()
+                        ),
+                        false,
+                    );
+                    let url = self.download.url.clone();
+                    let dest = self.download.dest_dir.clone();
+                    let fmt = self.download.format;
+                    let qual = self.download.quality;
+                    let skip = self.download.skip_existing;
+                    self.spawn_download_run(url, dest, fmt, qual, skip, Some(indices));
+                }
+                _ => {}
+            }
+            return;
+        }
+
         match key.code {
             KeyCode::Char('q') | KeyCode::Char('Q') => self.should_quit = true,
             KeyCode::Tab => {
@@ -871,6 +1156,13 @@ impl App {
 
         match mouse.kind {
             MouseEventKind::Down(MouseButton::Left) => {
+                // Check sidebar section clicks
+                for (rect, sec) in self.sidebar_rects.clone() {
+                    if contains(rect, col, row) {
+                        self.section = sec;
+                        return;
+                    }
+                }
                 // Check action buttons
                 for (rect, btn) in self.button_rects.clone() {
                     if contains(rect, col, row) {
@@ -1176,31 +1468,10 @@ impl App {
     }
 
     pub fn action_open_download(&mut self) {
-        let dest_dir = resolve_download_dir(
-            None,
-            self.prefs.download_dir.as_deref(),
-            self.prefs.source_path.as_deref(),
-        );
-        self.modal = Some(Modal::Download {
-            url: String::new(),
-            editing_url: true,
-            dest_dir,
-            format: self.prefs.download_format,
-            quality: self.prefs.download_quality,
-            skip_existing: self.prefs.download_skip_existing,
-            probing: false,
-            probe: None,
-            selected_items: HashSet::new(),
-            item_cursor: 0,
-            downloading: false,
-            progress: 0.0,
-            status_text: "Paste or type a URL and press [Enter] to inspect playlist/audio."
-                .to_string(),
-            logs: Vec::new(),
-            finished: false,
-            failed: false,
-            scroll: 0,
-        });
+        self.section = ActiveSection::Download;
+        if self.download.url.is_empty() && self.download.probe.is_none() {
+            self.download.editing_url = true;
+        }
     }
 
     fn spawn_download_probe(&mut self, url: String) {
@@ -1208,19 +1479,8 @@ impl App {
             Ok(d) => d,
             Err(e) => {
                 let msg = e.to_string().replace('\n', " ");
-                if let Some(Modal::Download {
-                    probing,
-                    status_text,
-                    failed,
-                    logs,
-                    ..
-                }) = &mut self.modal
-                {
-                    *probing = false;
-                    *failed = true;
-                    *status_text = msg.clone();
-                    logs.push(format!("[ERROR] {msg}"));
-                }
+                self.download.probing = false;
+                self.download.error = Some(msg.clone());
                 self.set_status(msg, true);
                 return;
             }

@@ -1,8 +1,9 @@
 pub mod app;
 pub mod render;
+pub mod theme;
 
 use std::io;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{self, DisableMouseCapture, EnableMouseCapture, Event};
 use crossterm::execute;
@@ -44,8 +45,13 @@ async fn event_loop(
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
     app: &mut App,
 ) -> io::Result<()> {
+    let mut last_theme_check = Instant::now();
     loop {
         app.poll_background_events();
+        if last_theme_check.elapsed() >= Duration::from_secs(1) {
+            app.theme.reload_if_changed();
+            last_theme_check = Instant::now();
+        }
         terminal.draw(|frame| render::draw(frame, app))?;
 
         if app.should_quit {

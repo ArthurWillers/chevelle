@@ -1,108 +1,233 @@
 use ratatui::Frame;
 use ratatui::layout::{Alignment, Constraint, Direction, Layout, Rect};
-use ratatui::style::{Color, Modifier, Style};
+use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Clear, Gauge, List, ListItem, Paragraph, Wrap};
 use ratatui_image::StatefulImage;
 
 use crate::core::burner::BurnPhase;
+use crate::core::downloader::ItemDownloadStatus;
 use crate::core::splitter::format_mm_ss;
-use crate::ui::app::{ActionButton, App, DiscBurnState, FocusPane, Modal, SPEED_OPTIONS, on_off};
-
-// Readable dark palette — color is always paired with explicit text labels.
-const BG_DARK: Color = Color::Rgb(16, 18, 24);
-const BG_PANEL: Color = Color::Rgb(24, 28, 36);
-const FG_PRIMARY: Color = Color::Rgb(235, 238, 245);
-const FG_MUTED: Color = Color::Rgb(150, 160, 178);
-const ACCENT: Color = Color::Rgb(92, 198, 255);
-const OK_COLOR: Color = Color::Rgb(110, 220, 140);
-const WARN_COLOR: Color = Color::Rgb(245, 195, 85);
-const ERR_COLOR: Color = Color::Rgb(245, 105, 105);
+use crate::ui::app::{ActiveSection, App, DiscBurnState, FocusPane, Modal, SPEED_OPTIONS, on_off};
 
 pub fn draw(frame: &mut Frame, app: &mut App) {
     let area = frame.area();
-    frame.render_widget(Block::default().style(Style::default().bg(BG_DARK)), area);
+    let t = app.theme.clone();
+    frame.render_widget(Block::default().style(Style::default().bg(t.bg)), area);
 
     let root = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(2), // Header
-            Constraint::Min(10),   // Main split
-            Constraint::Length(3), // Action buttons
-            Constraint::Length(1), // Status bar
-        ])
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(25), Constraint::Min(50)])
         .split(area);
 
-    draw_header(frame, app, root[0]);
-
-    let main_cols = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
-        .split(root[1]);
-
-    app.browser_rect = main_cols[0];
-    draw_browser(frame, app, main_cols[0]);
-    draw_workspace(frame, app, main_cols[1]);
-    draw_action_bar(frame, app, root[2]);
-    draw_status_bar(frame, app, root[3]);
+    draw_sidebar(frame, app, root[0]);
+    draw_main_area(frame, app, root[1]);
 
     if let Some(modal) = app.modal.clone() {
         draw_modal(frame, app, &modal, area);
     }
 }
 
-fn draw_header(frame: &mut Frame, app: &App, area: Rect) {
-    let drive_count = app.detected_drives.len();
-    let drive_badge = if drive_count > 0 {
-        format!(
-            "{} ({drive_count} drive(s) detected)",
-            app.prefs.burn_device
-        )
+fn draw_sidebar(frame: &mut Frame, app: &mut App, area: Rect) {
+    let t = &app.theme;
+    let block = Block::default()
+        .borders(Borders::RIGHT)
+        .border_style(Style::default().fg(t.border))
+        .style(Style::default().bg(t.sidebar_bg));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3), // Brand header
+            Constraint::Length(6), // 4 nav items
+            Constraint::Min(1),    // Spacer
+            Constraint::Length(8), // Status footer (drive + tools + theme)
+        ])
+        .split(inner);
+
+    // Brand
+    let brand = Paragraph::new(vec![
+        Line::from(Span::styled(
+            " CHEVELLE",
+            Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            " Audio CD Mastering",
+            Style::default().fg(t.muted),
+        )),
+    ]);
+    frame.render_widget(brand, rows[0]);
+
+    // Navigation (4 unified sections matching chevelle-desktop)
+    let nav_items = [
+        (ActiveSection::Collection, "1", "Colecao"),
+        (ActiveSection::Tagging, "2", "Etiquetar"),
+        (ActiveSection::Discs, "3", "Discos"),
+        (ActiveSection::Download, "4", "Baixar"),
+    ];
+
+    app.sidebar_rects.clear();
+    let nav_rects = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(0),
+        ])
+        .split(rows[1]);
+
+    for (i, (sec, key, label)) in nav_items.iter().enumerate() {
+        app.sidebar_rects.push((nav_rects[i], *sec));
+        let active = app.section == *sec;
+        let style = if active {
+            Style::default()
+                .fg(t.accent_fg)
+                .bg(t.accent)
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(t.fg)
+        };
+        let marker = if active { ">" } else { " " };
+        frame.render_widget(
+            Paragraph::new(format!(" {marker} [{key}] {label}")).style(style),
+            nav_rects[i],
+        );
+    }
+
+    // Sidebar footer: optical drive, tools, live Omarchy theme
+    let drive_line = if let Some(first) = app.detected_drives.first() {
+        format!(" Drive: {}", first.device)
     } else {
-        format!("{} (no drive detected)", app.prefs.burn_device)
+        " Drive: nenhum local".to_string()
+    };
+    let tool_badge = |ok: bool| if ok { "OK" } else { "--" };
+    let footer_lines = vec![
+        Line::from(Span::styled(
+            " ─────────────────────",
+            Style::default().fg(t.border),
+        )),
+        Line::from(Span::styled(
+            drive_line,
+            Style::default().fg(if app.detected_drives.is_empty() {
+                t.muted
+            } else {
+                t.ok
+            }),
+        )),
+        Line::from(Span::styled(
+            format!(
+                " ffmpeg [{}]  wodim [{}]",
+                tool_badge(app.tools.ffmpeg),
+                tool_badge(app.tools.wodim)
+            ),
+            Style::default().fg(t.muted),
+        )),
+        Line::from(Span::styled(
+            format!(
+                " fpcalc [{}]  yt-dlp[{}]",
+                tool_badge(app.tools.fpcalc),
+                tool_badge(app.tools.ytdlp)
+            ),
+            Style::default().fg(t.muted),
+        )),
+        Line::from(Span::styled(
+            format!(" Speed: {}x | DAO", app.prefs.burn_speed),
+            Style::default().fg(t.muted),
+        )),
+        Line::from(Span::styled(
+            format!(" Tema: {}", t.label()),
+            Style::default().fg(t.muted),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(footer_lines), rows[3]);
+}
+
+fn draw_main_area(frame: &mut Frame, app: &mut App, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(2), // Clean section header + thin divider
+            Constraint::Min(10),   // Content
+            Constraint::Length(1), // Compact status + contextual shortcuts
+        ])
+        .split(area);
+
+    draw_section_header(frame, app, cols[0]);
+
+    match app.section {
+        ActiveSection::Collection => draw_collection_view(frame, app, cols[1]),
+        ActiveSection::Tagging => draw_tagging_view(frame, app, cols[1]),
+        ActiveSection::Discs => draw_discs_view(frame, app, cols[1]),
+        ActiveSection::Download => draw_download_view(frame, app, cols[1]),
+    }
+
+    draw_status_bar(frame, app, cols[2]);
+}
+
+fn draw_section_header(frame: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let (title, hint) = match app.section {
+        ActiveSection::Collection => (
+            "1 · Colecao",
+            "[S] Source  [D] Dest  [N] NewDir  [F] Settings  [R] Refresh  [Q] Quit",
+        ),
+        ActiveSection::Tagging => (
+            "2 · Etiquetar (CLI: chevelle identify / tag-apply)",
+            "[1] Colecao  [3] Discos  [4] Baixar  [F] Settings  [T] Reload Theme",
+        ),
+        ActiveSection::Discs => (
+            "3 · Discos (DAO Gapless)",
+            "[M] Mode  [C] Convert  [B] Burn (Dry-Run)  [E] Erase RW  [F] Settings",
+        ),
+        ActiveSection::Download => (
+            "4 · Baixar (yt-dlp)",
+            "[U] URL  [Enter/P] Carregar playlist  [Space] Marcar  [A] Todas/Nenhuma  [D] Baixar",
+        ),
     };
 
-    let line1 = Line::from(vec![
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .split(area);
+
+    let line = Line::from(vec![
         Span::styled(
-            " CHEVELLE ",
-            Style::default()
-                .fg(BG_DARK)
-                .bg(ACCENT)
-                .add_modifier(Modifier::BOLD),
+            format!(" {title}"),
+            Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(
-            " Audio CD Mastering & Burning (DAO Gapless) ",
-            Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
-        ),
-        Span::styled(
-            format!("| Drive: {drive_badge} | Speed: {}x", app.prefs.burn_speed),
-            Style::default().fg(FG_MUTED),
-        ),
+        Span::styled(format!("   {hint}"), Style::default().fg(t.muted)),
     ]);
+    frame.render_widget(Paragraph::new(line), rows[0]);
 
-    let line2 = Line::from(vec![Span::styled(
-        format!(
-            " Norm: [{}]  CD-Text: [{}]  Verify: [{}]  Eject: [{}]  | Tab: switch pane",
-            on_off(app.prefs.normalize_audio),
-            on_off(app.prefs.cd_text),
-            on_off(app.prefs.verify_after_burn),
-            on_off(app.prefs.burn_eject),
-        ),
-        Style::default().fg(FG_MUTED),
-    )]);
-
+    let divider = "─".repeat(area.width as usize);
     frame.render_widget(
-        Paragraph::new(vec![line1, line2]).style(Style::default().bg(BG_PANEL)),
-        area,
+        Paragraph::new(divider).style(Style::default().fg(t.border)),
+        rows[1],
     );
 }
 
+fn draw_collection_view(frame: &mut Frame, app: &mut App, area: Rect) {
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(36), Constraint::Percentage(64)])
+        .split(area);
+
+    app.browser_rect = cols[0];
+    draw_browser(frame, app, cols[0]);
+    draw_workspace(frame, app, cols[1]);
+}
+
 fn draw_browser(frame: &mut Frame, app: &mut App, area: Rect) {
+    let t = &app.theme;
     let focused = app.focus == FocusPane::Browser;
-    let border_color = if focused { ACCENT } else { FG_MUTED };
+    let border_color = if focused { t.accent } else { t.border };
     let title = format!(
-        " Browse{} : {} ",
-        if focused { " [ACTIVE]" } else { "" },
+        " Pastas{} : {} ",
+        if focused { " [ATIVO]" } else { "" },
         app.current_dir.display()
     );
 
@@ -132,13 +257,13 @@ fn draw_browser(frame: &mut Frame, app: &mut App, area: Rect) {
             let is_sel = idx == app.browser_selected;
             let style = if is_sel {
                 Style::default()
-                    .fg(BG_DARK)
-                    .bg(ACCENT)
+                    .fg(t.accent_fg)
+                    .bg(t.accent)
                     .add_modifier(Modifier::BOLD)
             } else if entry.is_dir {
-                Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD)
+                Style::default().fg(t.fg).add_modifier(Modifier::BOLD)
             } else {
-                Style::default().fg(FG_MUTED)
+                Style::default().fg(t.muted)
             };
             ListItem::new(Line::from(Span::styled(
                 format!("{prefix}{}", entry.name),
@@ -152,19 +277,17 @@ fn draw_browser(frame: &mut Frame, app: &mut App, area: Rect) {
             .borders(Borders::ALL)
             .border_style(Style::default().fg(border_color))
             .title(title)
-            .style(Style::default().bg(BG_PANEL)),
+            .style(Style::default().bg(t.surface)),
     );
 
     frame.render_widget(list, area);
 }
 
 fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme.clone();
     let chunks = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(5), // Paths & split mode
-            Constraint::Min(5),    // Disc preview
-        ])
+        .constraints([Constraint::Length(5), Constraint::Min(5)])
         .split(area);
 
     let src_text = app
@@ -172,28 +295,37 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
         .source_path
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(none — press [S] on a folder)".to_string());
+        .unwrap_or_else(|| "(nenhuma — pressione [S] em uma pasta)".to_string());
     let dst_text = app
         .prefs
         .dest_path
         .as_ref()
         .map(|p| p.display().to_string())
-        .unwrap_or_else(|| "(none — press [D] on a folder)".to_string());
+        .unwrap_or_else(|| "(nenhuma — pressione [D] em uma pasta)".to_string());
 
     let info_lines = vec![
         Line::from(vec![
-            Span::styled(" [S] Source: ", Style::default().fg(FG_MUTED)),
-            Span::styled(src_text, Style::default().fg(ACCENT)),
+            Span::styled(" [S] Origem:  ", Style::default().fg(t.muted)),
+            Span::styled(src_text, Style::default().fg(t.accent)),
         ]),
         Line::from(vec![
-            Span::styled(" [D] Dest:   ", Style::default().fg(FG_MUTED)),
-            Span::styled(dst_text, Style::default().fg(ACCENT)),
+            Span::styled(" [D] Destino: ", Style::default().fg(t.muted)),
+            Span::styled(dst_text, Style::default().fg(t.accent)),
         ]),
         Line::from(vec![
-            Span::styled(" [M] Mode:   ", Style::default().fg(FG_MUTED)),
+            Span::styled(" [M] Divisao: ", Style::default().fg(t.muted)),
             Span::styled(
                 app.prefs.split_mode.label(),
-                Style::default().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+            ),
+            Span::styled(
+                format!(
+                    "  | Norm:[{}] CD-Text:[{}] Verify:[{}]",
+                    on_off(app.prefs.normalize_audio),
+                    on_off(app.prefs.cd_text),
+                    on_off(app.prefs.verify_after_burn)
+                ),
+                Style::default().fg(t.muted),
             ),
         ]),
     ];
@@ -214,9 +346,9 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
         Paragraph::new(info_lines).block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(FG_MUTED))
-                .title(" Project ")
-                .style(Style::default().bg(BG_PANEL)),
+                .border_style(Style::default().fg(t.border))
+                .title(" Projeto ")
+                .style(Style::default().bg(t.surface)),
         ),
         top_cols[0],
     );
@@ -224,9 +356,9 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
     if top_cols.len() > 1 {
         let cover_block = Block::default()
             .borders(Borders::ALL)
-            .border_style(Style::default().fg(FG_MUTED))
-            .title(" Cover ")
-            .style(Style::default().bg(BG_PANEL));
+            .border_style(Style::default().fg(t.border))
+            .title(" Capa ")
+            .style(Style::default().bg(t.surface));
         let inner = cover_block.inner(top_cols[1]);
         frame.render_widget(cover_block, top_cols[1]);
         if let Some(ref mut proto) = app.cover_protocol {
@@ -234,7 +366,7 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
         } else if let Some(ref info) = app.cover_fallback_text {
             frame.render_widget(
                 Paragraph::new(info.as_str())
-                    .style(Style::default().fg(FG_MUTED))
+                    .style(Style::default().fg(t.muted))
                     .wrap(Wrap { trim: true }),
                 inner,
             );
@@ -245,13 +377,133 @@ fn draw_workspace(frame: &mut Frame, app: &mut App, area: Rect) {
     draw_disc_preview(frame, app, chunks[1]);
 }
 
+fn draw_tagging_view(frame: &mut Frame, app: &mut App, area: Rect) {
+    let t = app.theme.clone();
+    let cols = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Length(28), Constraint::Min(30)])
+        .split(area);
+
+    // Left panel: cover + folder summary
+    let cover_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(t.border))
+        .title(" Capa & Resumo ")
+        .style(Style::default().bg(t.surface));
+    let left_inner = cover_block.inner(cols[0]);
+    frame.render_widget(cover_block, cols[0]);
+
+    let left_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Length(12), Constraint::Min(4)])
+        .split(left_inner);
+
+    if let Some(ref mut proto) = app.cover_protocol {
+        frame.render_stateful_widget(StatefulImage::default(), left_rows[0], proto);
+    } else {
+        let msg = app
+            .cover_fallback_text
+            .as_deref()
+            .unwrap_or("Sem capa embutida");
+        frame.render_widget(
+            Paragraph::new(msg)
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(t.muted)),
+            left_rows[0],
+        );
+    }
+
+    let info = vec![
+        Line::from(Span::styled(
+            format!("Faixas: {}", app.tracks.len()),
+            Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
+        )),
+        Line::from(Span::styled(
+            format!(
+                "fpcalc: {}",
+                if app.tools.fpcalc {
+                    "disponivel"
+                } else {
+                    "ausente (fallback texto)"
+                }
+            ),
+            Style::default().fg(if app.tools.fpcalc { t.ok } else { t.warn }),
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "Para reconhecimento completo:",
+            Style::default().fg(t.muted),
+        )),
+        Line::from(Span::styled(
+            "chevelle identify <pasta>",
+            Style::default().fg(t.accent),
+        )),
+    ];
+    frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), left_rows[1]);
+
+    // Right panel: track metadata table
+    let mut lines = Vec::new();
+    if app.tracks.is_empty() {
+        lines.push(Line::from(Span::styled(
+            "  Selecione uma pasta de audio na aba [1] Colecao para inspecionar as tags.",
+            Style::default().fg(t.muted),
+        )));
+    } else {
+        lines.push(Line::from(Span::styled(
+            format!(
+                "  {:<4} {:<32} {:<24} {:>6}",
+                "#", "Titulo", "Artista / Album", "Dur."
+            ),
+            Style::default().fg(t.muted).add_modifier(Modifier::BOLD),
+        )));
+        for (i, tr) in app.tracks.iter().enumerate() {
+            let meta = match (&tr.tags.artist, &tr.tags.album) {
+                (Some(a), Some(al)) => format!("{a} — {al}"),
+                (Some(a), None) => a.clone(),
+                (None, Some(al)) => al.clone(),
+                (None, None) => "(sem tags)".to_string(),
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!("  {:>2}.  ", i + 1), Style::default().fg(t.muted)),
+                Span::styled(
+                    format!("{:<32} ", truncate(tr.display_title(), 32)),
+                    Style::default().fg(t.fg),
+                ),
+                Span::styled(
+                    format!("{:<24} ", truncate(&meta, 24)),
+                    Style::default().fg(t.muted),
+                ),
+                Span::styled(format_mm_ss(tr.duration), Style::default().fg(t.accent)),
+            ]));
+        }
+    }
+
+    frame.render_widget(
+        Paragraph::new(lines)
+            .scroll((app.preview_scroll as u16, 0))
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(t.border))
+                    .title(" Metadados das Faixas ")
+                    .style(Style::default().bg(t.surface)),
+            ),
+        cols[1],
+    );
+}
+
+fn draw_discs_view(frame: &mut Frame, app: &mut App, area: Rect) {
+    app.preview_rect = area;
+    draw_disc_preview(frame, app, area);
+}
+
 fn draw_disc_preview(frame: &mut Frame, app: &App, area: Rect) {
-    let focused = app.focus == FocusPane::DiscPreview;
-    let border_color = if focused { ACCENT } else { FG_MUTED };
+    let t = &app.theme;
+    let focused = app.focus == FocusPane::DiscPreview || app.section == ActiveSection::Discs;
+    let border_color = if focused { t.accent } else { t.border };
     let total_time: f64 = app.discs.iter().map(|d| d.total_seconds()).sum();
     let title = format!(
-        " Disc Preview{} — {} disc(s), {} tracks, total {} ",
-        if focused { " [ACTIVE]" } else { "" },
+        " Plano de Discos — {} disco(s), {} faixas, total {} ",
         app.discs.len(),
         app.tracks.len(),
         format_mm_ss(total_time)
@@ -261,54 +513,54 @@ fn draw_disc_preview(frame: &mut Frame, app: &App, area: Rect) {
     if app.discs.is_empty() {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(
-            "  Select a folder with audio files in the browser and press [S] to preview discs.",
-            Style::default().fg(FG_MUTED),
+            "  Selecione uma pasta com audio em [1] Colecao e pressione [S] para montar os discos.",
+            Style::default().fg(t.muted),
         )));
     } else {
         for disc in &app.discs {
             let mins = disc.total_seconds() / 60.0;
             let (cap_label, cap_color) = if mins > 80.0 {
-                ("[OVERFLOW]", ERR_COLOR)
+                ("[OVERFLOW]", t.err)
             } else if mins >= 74.0 {
-                ("[NEAR LIMIT]", WARN_COLOR)
+                ("[NEAR LIMIT]", t.warn)
             } else {
-                ("[OK]", OK_COLOR)
+                ("[OK]", t.ok)
             };
 
             let burn_badge = match app.disc_state(disc.id) {
-                DiscBurnState::Burned => (" [BURNED]", OK_COLOR),
-                DiscBurnState::Failed => (" [FAILED]", ERR_COLOR),
+                DiscBurnState::Burned => (" [GRAVADO]", t.ok),
+                DiscBurnState::Failed => (" [FALHOU]", t.err),
                 DiscBurnState::Pending => {
                     if app.disc_wavs_ready(disc) {
-                        (" [WAV READY]", ACCENT)
+                        (" [WAV PRONTO]", t.accent)
                     } else {
-                        (" [NEEDS CONVERT]", FG_MUTED)
+                        (" [CONVERTER]", t.muted)
                     }
                 }
             };
 
             let fill_ratio = (disc.total_seconds() / app.splitter.limit_seconds).clamp(0.0, 1.0);
-            let bar_w = 20usize;
+            let bar_w = 18usize;
             let filled = (fill_ratio * bar_w as f64).round() as usize;
             let bar = format!(
                 "[{}{}]",
-                "#".repeat(filled),
-                "-".repeat(bar_w.saturating_sub(filled))
+                "█".repeat(filled),
+                "░".repeat(bar_w.saturating_sub(filled))
             );
 
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!("CD {} ", disc.id),
-                    Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                    format!(" CD {} ", disc.id),
+                    Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
                     format!(
-                        "({} tracks) {} {} ",
+                        "({} faixas) {} {} ",
                         disc.tracks.len(),
                         format_mm_ss(disc.total_seconds()),
                         bar
                     ),
-                    Style::default().fg(FG_PRIMARY),
+                    Style::default().fg(t.fg),
                 ),
                 Span::styled(
                     cap_label,
@@ -323,16 +575,13 @@ fn draw_disc_preview(frame: &mut Frame, app: &App, area: Rect) {
             ]));
 
             for (i, track) in disc.tracks.iter().enumerate() {
-                let title_str = truncate(&track.title, 44);
+                let title_str = truncate(track.display_title(), 46);
                 lines.push(Line::from(vec![
                     Span::styled(
-                        format!("  {:2}. {:<44} ", i + 1, title_str),
-                        Style::default().fg(FG_MUTED),
+                        format!("   {:2}. {:<46} ", i + 1, title_str),
+                        Style::default().fg(t.muted),
                     ),
-                    Span::styled(
-                        format_mm_ss(track.duration),
-                        Style::default().fg(FG_PRIMARY),
-                    ),
+                    Span::styled(format_mm_ss(track.duration), Style::default().fg(t.fg)),
                 ]));
             }
             lines.push(Line::from(""));
@@ -346,69 +595,285 @@ fn draw_disc_preview(frame: &mut Frame, app: &App, area: Rect) {
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(border_color))
                 .title(title)
-                .style(Style::default().bg(BG_PANEL)),
+                .style(Style::default().bg(t.surface)),
         );
 
     frame.render_widget(preview, area);
 }
 
-fn draw_action_bar(frame: &mut Frame, app: &mut App, area: Rect) {
-    let ready = app.has_ready_discs();
-    let buttons = [
-        ("[S] Source", ActionButton::Source, true, ACCENT),
-        ("[D] Dest", ActionButton::Dest, true, ACCENT),
-        ("[N] NewDir", ActionButton::NewFolder, true, FG_PRIMARY),
-        ("[M] Mode", ActionButton::Mode, true, WARN_COLOR),
-        ("[C] Convert", ActionButton::Convert, ready, OK_COLOR),
-        ("[B] Burn", ActionButton::Burn, ready, WARN_COLOR),
-        ("[E] Erase RW", ActionButton::Erase, true, ERR_COLOR),
-        ("[W] Download", ActionButton::Download, true, ACCENT),
-        ("[F] Settings", ActionButton::Settings, true, ACCENT),
-        ("[R] Refresh", ActionButton::Refresh, true, FG_PRIMARY),
-        ("[Q] Quit", ActionButton::Quit, true, FG_MUTED),
-    ];
+fn draw_download_view(frame: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
+    let dl = &app.download;
 
-    let constraints = vec![Constraint::Ratio(1, buttons.len() as u32); buttons.len()];
-    let rects = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints(constraints)
+    let rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(4), // URL + format/dest controls
+            Constraint::Length(3), // Overall playlist progress bar
+            Constraint::Min(6),    // Per-track list with checkbox + individual progress bar
+            Constraint::Length(1), // Action footer
+        ])
         .split(area);
 
-    app.button_rects.clear();
-    for (i, (label, id, enabled, color)) in buttons.iter().enumerate() {
-        app.button_rects.push((rects[i], *id));
-        let fg = if *enabled { *color } else { FG_MUTED };
-        let widget = Paragraph::new(*label)
-            .alignment(Alignment::Center)
-            .style(Style::default().fg(fg).add_modifier(Modifier::BOLD))
-            .block(
+    // URL & controls
+    let url_display = if dl.url.is_empty() && !dl.editing_url {
+        "(pressione [U] para colar a URL da playlist ou faixa)".to_string()
+    } else {
+        format!("{}{}", dl.url, if dl.editing_url { "_" } else { "" })
+    };
+    let header_lines = vec![
+        Line::from(vec![
+            Span::styled(" [U] URL: ", Style::default().fg(t.muted)),
+            Span::styled(
+                url_display,
+                Style::default()
+                    .fg(if dl.editing_url { t.accent } else { t.fg })
+                    .add_modifier(if dl.editing_url {
+                        Modifier::BOLD
+                    } else {
+                        Modifier::empty()
+                    }),
+            ),
+            Span::styled(
+                if dl.probing {
+                    "  [CARREGANDO PLAYLIST...]"
+                } else {
+                    "  [Enter/P: Carregar playlist]"
+                },
+                Style::default().fg(t.accent),
+            ),
+        ]),
+        Line::from(Span::styled(
+            format!(
+                " Destino: {}  |  [F] Formato: {}  |  [X] Qualidade: {}  |  [S] Pular existentes: [{}]",
+                dl.dest_dir.display(),
+                dl.format.as_str(),
+                if dl.format.is_lossy() {
+                    dl.quality.as_str()
+                } else {
+                    "lossless"
+                },
+                on_off(dl.skip_existing)
+            ),
+            Style::default().fg(t.muted),
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(header_lines).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(if dl.editing_url { t.accent } else { t.border }))
+                .style(Style::default().bg(t.surface)),
+        ),
+        rows[0],
+    );
+
+    // Overall playlist progress bar
+    let overall_ratio = (dl.overall_percent / 100.0).clamp(0.0, 1.0);
+    let overall_label = if dl.downloading {
+        format!(
+            "{}/{} faixas · {:.0}%{}{}",
+            dl.current_item,
+            dl.total_items.max(1),
+            dl.overall_percent,
+            dl.speed
+                .as_deref()
+                .map(|s| format!(" · {s}"))
+                .unwrap_or_default(),
+            dl.eta
+                .as_deref()
+                .map(|e| format!(" · ETA {e}"))
+                .unwrap_or_default(),
+        )
+    } else if dl.finished_dir.is_some() {
+        format!(
+            "Concluido (100%) — [L] abrir pasta na Colecao ({})",
+            dl.dest_dir.display()
+        )
+    } else if let Some(ref p) = dl.probe {
+        format!(
+            "{} — {}/{} selecionadas (pronto para [D] Baixar)",
+            truncate(&p.title, 36),
+            dl.selected_items.len(),
+            p.item_count
+        )
+    } else {
+        "Passo 1: informe uma URL e carregue a playlist antes de baixar".to_string()
+    };
+
+    let gauge_color = if dl.error.is_some() {
+        t.err
+    } else if dl.finished_dir.is_some() {
+        t.ok
+    } else {
+        t.accent
+    };
+    let overall_gauge = Gauge::default()
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(t.border))
+                .title(" Progresso Geral da Playlist ")
+                .style(Style::default().bg(t.surface)),
+        )
+        .gauge_style(Style::default().fg(gauge_color).bg(t.bg))
+        .ratio(overall_ratio)
+        .label(overall_label);
+    frame.render_widget(overall_gauge, rows[1]);
+
+    // Per-track list with checkbox + individual progress bar & status
+    if let Some(ref p) = dl.probe {
+        let items: Vec<ListItem> = p
+            .items
+            .iter()
+            .enumerate()
+            .map(|(idx, it)| {
+                let checked = if dl.selected_items.contains(&it.index) {
+                    "[x]"
+                } else {
+                    "[ ]"
+                };
+                let dur = it
+                    .duration_seconds
+                    .map(format_mm_ss)
+                    .unwrap_or_else(|| "--:--".to_string());
+
+                let prog = dl.item_progress.get(&it.index);
+                let (bar_str, status_str, status_color) = match prog {
+                    Some(pr) => {
+                        let filled = ((pr.percent / 100.0).clamp(0.0, 1.0) * 10.0).round() as usize;
+                        let bar = format!(
+                            "[{}{}]",
+                            "█".repeat(filled),
+                            "░".repeat(10usize.saturating_sub(filled))
+                        );
+                        match pr.status {
+                            ItemDownloadStatus::Queued => (bar, "Aguardando".to_string(), t.muted),
+                            ItemDownloadStatus::Downloading => {
+                                (bar, format!("Baixando {:>3.0}%", pr.percent), t.accent)
+                            }
+                            ItemDownloadStatus::Completed => {
+                                ("[██████████]".to_string(), "Concluida".to_string(), t.ok)
+                            }
+                            ItemDownloadStatus::Skipped => {
+                                ("[██████████]".to_string(), "Pulada".to_string(), t.warn)
+                            }
+                            ItemDownloadStatus::Error => (bar, "Erro".to_string(), t.err),
+                        }
+                    }
+                    None => (
+                        "[░░░░░░░░░░]".to_string(),
+                        "Aguardando".to_string(),
+                        t.muted,
+                    ),
+                };
+
+                let is_cur = idx == dl.item_cursor;
+                let row_bg = if is_cur { t.border } else { t.surface };
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!(" {checked} {:>2}. ", it.index),
+                        Style::default().fg(t.accent).bg(row_bg),
+                    ),
+                    Span::styled(
+                        format!("{:<36} ", truncate(&it.title, 36)),
+                        Style::default().fg(t.fg).bg(row_bg),
+                    ),
+                    Span::styled(format!("{dur}  "), Style::default().fg(t.muted).bg(row_bg)),
+                    Span::styled(
+                        format!("{bar_str} "),
+                        Style::default().fg(status_color).bg(row_bg),
+                    ),
+                    Span::styled(
+                        format!("{status_str:<14}"),
+                        Style::default()
+                            .fg(status_color)
+                            .bg(row_bg)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]))
+            })
+            .collect();
+
+        let all_selected = dl.selected_items.len() == p.items.len();
+        let toggle_hint = if all_selected {
+            "[A] Desmarcar todas"
+        } else {
+            "[A] Selecionar todas"
+        };
+        frame.render_widget(
+            List::new(items).block(
                 Block::default()
                     .borders(Borders::ALL)
-                    .border_style(Style::default().fg(fg))
-                    .style(Style::default().bg(BG_PANEL)),
-            );
-        frame.render_widget(widget, rects[i]);
+                    .border_style(Style::default().fg(t.border))
+                    .title(format!(
+                        " Faixas ({}/{}) · {toggle_hint} · [Space] Marcar ",
+                        dl.selected_items.len(),
+                        p.item_count
+                    ))
+                    .style(Style::default().bg(t.surface)),
+            ),
+            rows[2],
+        );
+    } else {
+        let empty_msg = if let Some(ref err) = dl.error {
+            format!("[ERRO] {err}")
+        } else if dl.probing {
+            "Carregando faixas da playlist via yt-dlp...".to_string()
+        } else {
+            "Cole uma URL ([U]) e pressione [Enter] para listar as musicas antes de baixar."
+                .to_string()
+        };
+        frame.render_widget(
+            Paragraph::new(empty_msg)
+                .alignment(Alignment::Center)
+                .style(Style::default().fg(if dl.error.is_some() { t.err } else { t.muted }))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .border_style(Style::default().fg(t.border))
+                        .title(" Faixas da Playlist ")
+                        .style(Style::default().bg(t.surface)),
+                ),
+            rows[2],
+        );
     }
+
+    let action_hint = if dl.downloading {
+        " [C / Esc] Cancelar download"
+    } else if dl.finished_dir.is_some() {
+        " [L] Abrir pasta baixada na Colecao  ·  [U] Nova URL"
+    } else if dl.probe.is_some() {
+        " [Space] Marcar faixa  ·  [A] Todas/Nenhuma  ·  [D] Baixar selecionadas  ·  [F] Formato  ·  [X] Qualidade"
+    } else {
+        " [U] Informar URL  ·  [Enter] Carregar playlist"
+    };
+    frame.render_widget(
+        Paragraph::new(action_hint).style(Style::default().fg(t.muted)),
+        rows[3],
+    );
 }
 
 fn draw_status_bar(frame: &mut Frame, app: &App, area: Rect) {
+    let t = &app.theme;
     let (prefix, color) = if app.status_is_error {
-        ("[ERROR] ", ERR_COLOR)
+        ("[ERRO] ", t.err)
     } else {
-        ("[INFO] ", OK_COLOR)
+        ("[OK] ", t.ok)
     };
     let bar = Paragraph::new(Line::from(vec![
         Span::styled(
-            prefix,
+            format!(" {prefix}"),
             Style::default().fg(color).add_modifier(Modifier::BOLD),
         ),
-        Span::styled(&app.status_message, Style::default().fg(FG_PRIMARY)),
+        Span::styled(&app.status_message, Style::default().fg(t.fg)),
     ]))
-    .style(Style::default().bg(BG_PANEL));
+    .style(Style::default().bg(t.sidebar_bg));
     frame.render_widget(bar, area);
 }
 
 fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
+    let t = &app.theme;
     match modal {
         Modal::NewFolder {
             parent_dir,
@@ -420,14 +885,14 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             let mut lines = vec![
                 Line::from(Span::styled(
                     format!("Parent: {}", parent_dir.display()),
-                    Style::default().fg(FG_MUTED),
+                    Style::default().fg(t.muted),
                 )),
                 Line::from(""),
                 Line::from(vec![
-                    Span::styled("Folder name: ", Style::default().fg(FG_PRIMARY)),
+                    Span::styled("Folder name: ", Style::default().fg(t.fg)),
                     Span::styled(
                         format!("{input}_"),
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                     ),
                 ]),
                 Line::from(""),
@@ -435,20 +900,20 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             if let Some(err) = error {
                 lines.push(Line::from(Span::styled(
                     format!("[ERROR] {err}"),
-                    Style::default().fg(ERR_COLOR),
+                    Style::default().fg(t.err),
                 )));
             }
             lines.push(Line::from(Span::styled(
                 "[Enter] Create   [Esc] Cancel",
-                Style::default().fg(FG_MUTED),
+                Style::default().fg(t.muted),
             )));
             frame.render_widget(
                 Paragraph::new(lines).wrap(Wrap { trim: false }).block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(ACCENT))
+                        .border_style(Style::default().fg(t.accent))
                         .title(" Create New Folder ")
-                        .style(Style::default().bg(BG_PANEL)),
+                        .style(Style::default().bg(t.surface)),
                 ),
                 popup,
             );
@@ -497,11 +962,11 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             let mut lines = vec![
                 Line::from(Span::styled(
                     format!("Drives: {drive_hint}"),
-                    Style::default().fg(FG_MUTED),
+                    Style::default().fg(t.muted),
                 )),
                 Line::from(Span::styled(
                     "Burn Mode: DAO (Disk-At-Once, gapless)",
-                    Style::default().fg(FG_MUTED),
+                    Style::default().fg(t.muted),
                 )),
                 Line::from(""),
             ];
@@ -510,11 +975,11 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 let is_sel = i == *selected_row;
                 let style = if is_sel {
                     Style::default()
-                        .fg(BG_DARK)
-                        .bg(ACCENT)
+                        .fg(t.accent_fg)
+                        .bg(t.accent)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(FG_PRIMARY)
+                    Style::default().fg(t.fg)
                 };
                 lines.push(Line::from(Span::styled(
                     format!(" {} {text} ", if is_sel { ">" } else { " " }),
@@ -525,16 +990,16 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "[Up/Down] Select  [Left/Right/Space] Change  [S] Save  [Esc] Cancel",
-                Style::default().fg(FG_MUTED),
+                Style::default().fg(t.muted),
             )));
 
             frame.render_widget(
                 Paragraph::new(lines).block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(ACCENT))
-                        .title(" Settings (saved to XDG config) ")
-                        .style(Style::default().bg(BG_PANEL)),
+                        .border_style(Style::default().fg(t.accent))
+                        .title(" Settings (XDG config) ")
+                        .style(Style::default().bg(t.surface)),
                 ),
                 popup,
             );
@@ -563,7 +1028,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             let mut lines = vec![
                 Line::from(Span::styled(
                     "Choose what to burn (next step shows the full dry-run plan before writing):",
-                    Style::default().fg(FG_MUTED),
+                    Style::default().fg(t.muted),
                 )),
                 Line::from(""),
             ];
@@ -594,11 +1059,11 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 let is_sel = idx == *selected;
                 let style = if is_sel {
                     Style::default()
-                        .fg(BG_DARK)
-                        .bg(WARN_COLOR)
+                        .fg(t.accent_fg)
+                        .bg(t.accent)
                         .add_modifier(Modifier::BOLD)
                 } else {
-                    Style::default().fg(FG_PRIMARY)
+                    Style::default().fg(t.fg)
                 };
                 lines.push(Line::from(Span::styled(
                     format!(" {} {opt} ", if is_sel { ">" } else { " " }),
@@ -609,16 +1074,16 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             lines.push(Line::from(""));
             lines.push(Line::from(Span::styled(
                 "[Up/Down] Choose  [Enter] Review Dry-Run Plan  [Esc] Cancel",
-                Style::default().fg(FG_MUTED),
+                Style::default().fg(t.muted),
             )));
 
             frame.render_widget(
                 Paragraph::new(lines).block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(WARN_COLOR))
+                        .border_style(Style::default().fg(t.warn))
                         .title(" Select Disc to Burn ")
-                        .style(Style::default().bg(BG_PANEL)),
+                        .style(Style::default().bg(t.surface)),
                 ),
                 popup,
             );
@@ -631,7 +1096,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             let mut lines = vec![
                 Line::from(Span::styled(
                     "DRY-RUN BURN PLAN — Review before writing to optical media",
-                    Style::default().fg(WARN_COLOR).add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
                 )),
                 Line::from(Span::styled(
                     format!(
@@ -642,7 +1107,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                         on_off(app.prefs.verify_after_burn),
                         on_off(app.prefs.burn_eject)
                     ),
-                    Style::default().fg(ACCENT),
+                    Style::default().fg(t.accent),
                 )),
                 Line::from(""),
             ];
@@ -671,7 +1136,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                         cap_status,
                         wav_status
                     ),
-                    Style::default().fg(FG_PRIMARY).add_modifier(Modifier::BOLD),
+                    Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
                 )));
                 for (i, track) in disc.tracks.iter().enumerate() {
                     lines.push(Line::from(Span::styled(
@@ -681,7 +1146,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                             truncate(track.display_title(), 48),
                             format_mm_ss(track.duration)
                         ),
-                        Style::default().fg(FG_MUTED),
+                        Style::default().fg(t.muted),
                     )));
                 }
                 lines.push(Line::from(""));
@@ -689,16 +1154,16 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
 
             lines.push(Line::from(Span::styled(
                 "[Y] CONFIRM & START BURNING   |   [N / Esc] Cancel   |   [Up/Down] Scroll",
-                Style::default().fg(OK_COLOR).add_modifier(Modifier::BOLD),
+                Style::default().fg(t.ok).add_modifier(Modifier::BOLD),
             )));
 
             frame.render_widget(
                 Paragraph::new(lines).scroll((*scroll as u16, 0)).block(
                     Block::default()
                         .borders(Borders::ALL)
-                        .border_style(Style::default().fg(WARN_COLOR))
+                        .border_style(Style::default().fg(t.warn))
                         .title(" Dry-Run Plan & Explicit Confirmation ")
-                        .style(Style::default().bg(BG_PANEL)),
+                        .style(Style::default().bg(t.surface)),
                 ),
                 popup,
             );
@@ -727,24 +1192,24 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 .split(popup);
 
             let border_color = if *failed {
-                ERR_COLOR
+                t.err
             } else if *finished {
-                OK_COLOR
+                t.ok
             } else {
-                ACCENT
+                t.accent
             };
             frame.render_widget(
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(border_color))
                     .title(" Converting Audio to 44.1kHz 16-bit WAV ")
-                    .style(Style::default().bg(BG_PANEL)),
+                    .style(Style::default().bg(t.surface)),
                 popup,
             );
 
             let log_lines: Vec<Line> = logs
                 .iter()
-                .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(FG_PRIMARY))))
+                .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(t.fg))))
                 .collect();
             frame.render_widget(
                 Paragraph::new(log_lines)
@@ -760,7 +1225,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             };
             let gauge = Gauge::default()
                 .block(Block::default().borders(Borders::ALL).title(" Progress "))
-                .gauge_style(Style::default().fg(OK_COLOR).bg(BG_DARK))
+                .gauge_style(Style::default().fg(t.ok).bg(t.bg))
                 .ratio(ratio)
                 .label(format!("{current_track}/{total_tracks} tracks"));
             frame.render_widget(gauge, inner[1]);
@@ -773,7 +1238,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             frame.render_widget(
                 Paragraph::new(footer)
                     .alignment(Alignment::Center)
-                    .style(Style::default().fg(FG_PRIMARY)),
+                    .style(Style::default().fg(t.fg)),
                 inner[2],
             );
         }
@@ -814,11 +1279,11 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                 BurnPhase::Error => "[ERROR]",
             };
             let border_color = if *failed {
-                ERR_COLOR
+                t.err
             } else if *finished {
-                OK_COLOR
+                t.ok
             } else {
-                WARN_COLOR
+                t.warn
             };
 
             frame.render_widget(
@@ -826,13 +1291,13 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(border_color))
                     .title(format!(" {title} {phase_badge} "))
-                    .style(Style::default().bg(BG_PANEL)),
+                    .style(Style::default().bg(t.surface)),
                 popup,
             );
 
             let log_lines: Vec<Line> = logs
                 .iter()
-                .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(FG_PRIMARY))))
+                .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(t.fg))))
                 .collect();
             frame.render_widget(
                 Paragraph::new(log_lines)
@@ -849,7 +1314,7 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             };
             let gauge = Gauge::default()
                 .block(Block::default().borders(Borders::ALL).title(" Progress "))
-                .gauge_style(Style::default().fg(border_color).bg(BG_DARK))
+                .gauge_style(Style::default().fg(border_color).bg(t.bg))
                 .ratio(ratio)
                 .label(label);
             frame.render_widget(gauge, inner[1]);
@@ -864,180 +1329,12 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
             frame.render_widget(
                 Paragraph::new(format!("{status_text}  |  {hint}"))
                     .alignment(Alignment::Center)
-                    .style(Style::default().fg(FG_PRIMARY)),
+                    .style(Style::default().fg(t.fg)),
                 inner[2],
             );
         }
 
-        Modal::Download {
-            url,
-            editing_url,
-            dest_dir,
-            format,
-            quality,
-            skip_existing,
-            probing,
-            probe,
-            selected_items,
-            item_cursor,
-            downloading,
-            progress,
-            status_text,
-            logs,
-            finished,
-            failed,
-            scroll,
-        } => {
-            let popup = centered_rect(80, 78, area);
-            frame.render_widget(Clear, popup);
-
-            let border_color = if *failed {
-                ERR_COLOR
-            } else if *finished {
-                OK_COLOR
-            } else {
-                ACCENT
-            };
-
-            frame.render_widget(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(border_color))
-                    .title(" Download Audio / Playlist (yt-dlp) ")
-                    .style(Style::default().bg(BG_PANEL)),
-                popup,
-            );
-
-            let inner = Layout::default()
-                .direction(Direction::Vertical)
-                .margin(1)
-                .constraints([
-                    Constraint::Length(4), // URL & options
-                    Constraint::Min(6),    // Playlist items or logs
-                    Constraint::Length(3), // Progress gauge
-                    Constraint::Length(2), // Hints
-                ])
-                .split(popup);
-
-            let header_lines = vec![
-                Line::from(vec![
-                    Span::styled("URL: ", Style::default().fg(FG_MUTED)),
-                    Span::styled(
-                        format!("{url}{}", if *editing_url { "_ [TYPING]" } else { "" }),
-                        Style::default().fg(ACCENT).add_modifier(Modifier::BOLD),
-                    ),
-                ]),
-                Line::from(Span::styled(
-                    format!(
-                        "Dest: {} | Format [F]: {} | Quality [Q]: {} | Skip existing [S]: [{}]",
-                        dest_dir.display(),
-                        format.as_str(),
-                        if format.is_lossy() {
-                            quality.as_str()
-                        } else {
-                            "lossless"
-                        },
-                        on_off(*skip_existing)
-                    ),
-                    Style::default().fg(FG_PRIMARY),
-                )),
-            ];
-            frame.render_widget(Paragraph::new(header_lines), inner[0]);
-
-            if *downloading || *finished {
-                let log_lines: Vec<Line> = logs
-                    .iter()
-                    .map(|l| Line::from(Span::styled(l.as_str(), Style::default().fg(FG_PRIMARY))))
-                    .collect();
-                frame.render_widget(
-                    Paragraph::new(log_lines).scroll((*scroll as u16, 0)).block(
-                        Block::default()
-                            .borders(Borders::ALL)
-                            .title(" Download Log "),
-                    ),
-                    inner[1],
-                );
-            } else if let Some(p) = probe {
-                let items: Vec<ListItem> = p
-                    .items
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, it)| {
-                        let checked = if selected_items.contains(&it.index) {
-                            "[x]"
-                        } else {
-                            "[ ]"
-                        };
-                        let dur = it
-                            .duration_seconds
-                            .map(format_mm_ss)
-                            .unwrap_or_else(|| "--:--".to_string());
-                        let is_cur = idx == *item_cursor;
-                        let style = if is_cur {
-                            Style::default()
-                                .fg(BG_DARK)
-                                .bg(ACCENT)
-                                .add_modifier(Modifier::BOLD)
-                        } else {
-                            Style::default().fg(FG_PRIMARY)
-                        };
-                        ListItem::new(Line::from(Span::styled(
-                            format!(
-                                " {checked} {:2}. {} ({dur})",
-                                it.index,
-                                truncate(&it.title, 54)
-                            ),
-                            style,
-                        )))
-                    })
-                    .collect();
-                frame.render_widget(
-                    List::new(items).block(Block::default().borders(Borders::ALL).title(format!(
-                        " {} — {}/{} selected ",
-                        truncate(&p.title, 40),
-                        selected_items.len(),
-                        p.item_count
-                    ))),
-                    inner[1],
-                );
-            } else {
-                let msg = if *probing {
-                    "Inspecting URL with yt-dlp..."
-                } else {
-                    "Enter a URL above and press [Enter] to inspect tracks before downloading."
-                };
-                frame.render_widget(
-                    Paragraph::new(msg)
-                        .style(Style::default().fg(FG_MUTED))
-                        .block(Block::default().borders(Borders::ALL).title(" Tracks ")),
-                    inner[1],
-                );
-            }
-
-            let ratio = (*progress / 100.0).clamp(0.0, 1.0);
-            let gauge = Gauge::default()
-                .block(Block::default().borders(Borders::ALL).title(" Progress "))
-                .gauge_style(Style::default().fg(border_color).bg(BG_DARK))
-                .ratio(ratio)
-                .label(format!("{progress:.0}%"));
-            frame.render_widget(gauge, inner[2]);
-
-            let hint = if *downloading {
-                "[C / Esc] Cancel"
-            } else if *finished {
-                "[L] Load Downloaded Folder into Collection  |  [Enter / Esc] Close"
-            } else if *editing_url {
-                "[Enter] Probe URL  |  [Esc] Cancel"
-            } else {
-                "[Space] Toggle  [A] All/None  [F] Format  [Q] Quality  [D] Download  [U] Edit URL  [Esc] Close"
-            };
-            frame.render_widget(
-                Paragraph::new(format!("{status_text}  |  {hint}"))
-                    .alignment(Alignment::Center)
-                    .style(Style::default().fg(FG_PRIMARY)),
-                inner[3],
-            );
-        }
+        Modal::Download { .. } => {}
     }
 }
 
