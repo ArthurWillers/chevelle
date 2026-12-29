@@ -65,17 +65,18 @@ ApplicationWindow {
                     // Discreet brand header
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 60
+                        Layout.preferredHeight: 68
 
                         RowLayout {
                             anchors.fill: parent
-                            anchors.leftMargin: 16
-                            anchors.rightMargin: 16
-                            spacing: 10
+                            anchors.leftMargin: 14
+                            anchors.rightMargin: 14
+                            spacing: 12
 
                             Image {
-                                Layout.preferredWidth: 22
-                                Layout.preferredHeight: 22
+                                Layout.preferredWidth: 40
+                                Layout.preferredHeight: 40
+                                Layout.alignment: Qt.AlignVCenter
                                 source: "qrc:/chevelle-desktop.svg"
                                 fillMode: Image.PreserveAspectFit
                             }
@@ -912,6 +913,15 @@ ApplicationWindow {
                                     Material.roundedScale: theme.radius
                                     focusPolicy: Qt.NoFocus
                                     onClicked: backend.cycleDownloadFormat()
+                                }
+
+                                CheckBox {
+                                    objectName: "playlistSubfolderCheck"
+                                    text: qsTr("Playlist subfolder")
+                                    checked: backend.createPlaylistSubfolder
+                                    enabled: !backend.downloadActive
+                                    focusPolicy: Qt.NoFocus
+                                    onToggled: backend.togglePlaylistSubfolder()
                                 }
 
                                 CheckBox {
