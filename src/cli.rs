@@ -4,6 +4,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 
 use crate::core::downloader::{AudioFormat, AudioQuality};
 use crate::core::splitter::SplitMode;
+use crate::core::usb::{UsbCapacity, UsbLayout};
 
 /// Chevelle — The Muscle Car of CD Burning.
 /// Linux TUI and JSON CLI core for mastering, tagging, and burning Audio CDs.
@@ -96,6 +97,46 @@ impl From<CliAudioQuality> for AudioQuality {
             CliAudioQuality::K256 => AudioQuality::K256,
             CliAudioQuality::K192 => AudioQuality::K192,
             CliAudioQuality::K128 => AudioQuality::K128,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliUsbCapacity {
+    #[value(name = "4gb")]
+    Gb4,
+    #[value(name = "8gb")]
+    Gb8,
+    #[value(name = "16gb")]
+    Gb16,
+    #[value(name = "32gb")]
+    Gb32,
+    Unlimited,
+}
+
+impl From<CliUsbCapacity> for UsbCapacity {
+    fn from(value: CliUsbCapacity) -> Self {
+        match value {
+            CliUsbCapacity::Gb4 => UsbCapacity::Gb4,
+            CliUsbCapacity::Gb8 => UsbCapacity::Gb8,
+            CliUsbCapacity::Gb16 => UsbCapacity::Gb16,
+            CliUsbCapacity::Gb32 => UsbCapacity::Gb32,
+            CliUsbCapacity::Unlimited => UsbCapacity::Unlimited,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, ValueEnum)]
+pub enum CliUsbLayout {
+    Flat,
+    ByAlbum,
+}
+
+impl From<CliUsbLayout> for UsbLayout {
+    fn from(value: CliUsbLayout) -> Self {
+        match value {
+            CliUsbLayout::Flat => UsbLayout::Flat,
+            CliUsbLayout::ByAlbum => UsbLayout::ByAlbum,
         }
     }
 }
@@ -261,6 +302,40 @@ pub enum Command {
         /// Emit streaming NDJSON progress events per item plus final summary.
         #[arg(long = "progress-json")]
         progress_json: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Plan how tracks in a folder will be organized for a USB pendrive (FAT32-safe names).
+    PlanUsb {
+        /// Folder containing audio files.
+        path: PathBuf,
+        /// USB capacity preset (4gb, 8gb, 16gb, 32gb, unlimited).
+        #[arg(long, value_enum, default_value = "8gb")]
+        capacity: CliUsbCapacity,
+        /// Folder layout strategy (flat or by-album).
+        #[arg(long, value_enum, default_value = "flat")]
+        layout: CliUsbLayout,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Export organized tracks directly to a USB pendrive folder (validates free space, never calls wodim).
+    ExportUsb {
+        /// Folder containing audio files.
+        path: PathBuf,
+        /// Destination USB pendrive folder / mountpoint.
+        #[arg(long)]
+        dest: PathBuf,
+        /// USB capacity preset (4gb, 8gb, 16gb, 32gb, unlimited).
+        #[arg(long, value_enum, default_value = "8gb")]
+        capacity: CliUsbCapacity,
+        /// Folder layout strategy (flat or by-album).
+        #[arg(long, value_enum, default_value = "flat")]
+        layout: CliUsbLayout,
+        /// Explicit confirmation required before copying files.
+        #[arg(long)]
+        confirm: bool,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,

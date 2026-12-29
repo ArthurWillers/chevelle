@@ -18,6 +18,7 @@ use crate::core::metadata::tagger::{
 use crate::core::metadata::{identify_target, scan_collection};
 use crate::core::preferences::Preferences;
 use crate::core::splitter::{SplitMode, Splitter, find_audio_files, format_mm_ss};
+use crate::core::usb::{export_usb, plan_usb};
 
 #[derive(Debug, Serialize)]
 struct DiscPlanEntry {
@@ -539,6 +540,65 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                     "Downloaded {} file(s) to {}",
                     summary.downloaded_files.len(),
                     summary.dest_dir.display()
+                );
+            }
+            Ok(())
+        }
+
+        Command::PlanUsb {
+            path,
+            capacity,
+            layout,
+            json,
+        } => {
+            let splitter = Splitter::default();
+            let files = find_audio_files(&path)?;
+            let loaded = splitter.load_tracks(&files);
+            let plan = plan_usb(&loaded.tracks, capacity.into(), layout.into());
+            if json {
+                print_json(&plan)?;
+            } else {
+                println!(
+                    "USB Plan ({}, {}): {} track(s), {:.1} MB [{}]",
+                    plan.capacity.label(),
+                    plan.layout.label(),
+                    plan.total_tracks,
+                    plan.total_mb,
+                    if plan.fits { "FITS" } else { "EXCEEDS" }
+                );
+                for entry in &plan.entries {
+                    println!("  {}", entry.relative_dest);
+                }
+            }
+            Ok(())
+        }
+
+        Command::ExportUsb {
+            path,
+            dest,
+            capacity,
+            layout,
+            confirm,
+            json,
+        } => {
+            if !confirm {
+                return Err(ChevelleError::InvalidArgument(
+                    "Refusing to export files to USB without explicit --confirm flag.".into(),
+                ));
+            }
+            let splitter = Splitter::default();
+            let files = find_audio_files(&path)?;
+            let loaded = splitter.load_tracks(&files);
+            let plan = plan_usb(&loaded.tracks, capacity.into(), layout.into());
+            let result = export_usb(&plan, &dest)?;
+            if json {
+                print_json(&result)?;
+            } else {
+                println!(
+                    "Exported {} file(s) ({:.1} MB) to {}",
+                    result.copied_files,
+                    result.total_bytes as f64 / (1024.0 * 1024.0),
+                    result.dest_dir.display()
                 );
             }
             Ok(())

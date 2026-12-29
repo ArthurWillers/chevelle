@@ -5,3 +5,4 @@ pub mod error;
 pub mod metadata;
 pub mod preferences;
 pub mod splitter;
+pub mod usb;
