@@ -289,11 +289,84 @@ void Backend::refreshDrives() {
                 });
 }
 
+static QString cleanHumanMessage(const QString &msg) {
+    QString s = msg.trimmed();
+    static const QString prefix = QStringLiteral("Invalid argument: ");
+    if (s.startsWith(prefix))
+        s = s.mid(prefix.size()).trimmed();
+    return s;
+}
+
+bool Backend::previewingCandidate() const {
+    return m_albumTitle.isEmpty() && m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size();
+}
+
+QString Backend::activeCoverUrl() const {
+    if (!m_coverUrl.isEmpty())
+        return m_coverUrl;
+    if (m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size())
+        return m_candidates[m_focusedCandidateIndex].toMap().value(QStringLiteral("coverUrl")).toString();
+    return {};
+}
+
+QString Backend::activeMusicBrainzUrl() const {
+    if (!m_musicBrainzUrl.isEmpty())
+        return m_musicBrainzUrl;
+    if (m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size())
+        return m_candidates[m_focusedCandidateIndex].toMap().value(QStringLiteral("musicbrainzUrl")).toString();
+    return {};
+}
+
+QString Backend::activeAlbumTitle() const {
+    if (!m_albumTitle.isEmpty())
+        return m_albumTitle;
+    if (m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size())
+        return m_candidates[m_focusedCandidateIndex].toMap().value(QStringLiteral("title")).toString();
+    return {};
+}
+
+QString Backend::activeAlbumArtist() const {
+    if (!m_albumArtist.isEmpty())
+        return m_albumArtist;
+    if (m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size())
+        return m_candidates[m_focusedCandidateIndex].toMap().value(QStringLiteral("artist")).toString();
+    return {};
+}
+
+QString Backend::activeAlbumYear() const {
+    if (!m_albumYear.isEmpty())
+        return m_albumYear;
+    if (m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size())
+        return m_candidates[m_focusedCandidateIndex].toMap().value(QStringLiteral("date")).toString();
+    return {};
+}
+
+QString Backend::activeAlbumMeta() const {
+    if (!m_albumMeta.isEmpty())
+        return m_albumMeta;
+    if (m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size())
+        return m_candidates[m_focusedCandidateIndex].toMap().value(QStringLiteral("metaSummary")).toString();
+    return {};
+}
+
+void Backend::focusCandidate(int index) {
+    if (index < 0 || index >= m_candidates.size())
+        return;
+    if (m_focusedCandidateIndex != index) {
+        m_focusedCandidateIndex = index;
+        emit stateChanged();
+    }
+}
+
 void Backend::identifyCollection() {
     if (m_folderPath.isEmpty())
         return;
 
-    m_statusMessage = QStringLiteral("Identifying collection...");
+    m_identifyActive = true;
+    m_taggingStage = (m_hasFpcalc && hasAcoustIdKey())
+                         ? QStringLiteral("Generating fingerprint & querying AcoustID…")
+                         : QStringLiteral("Searching MusicBrainz by text…");
+    m_statusMessage = m_taggingStage;
     emit stateChanged();
 
     runCoreJson({QStringLiteral("identify"), m_folderPath, QStringLiteral("--json")},
@@ -304,7 +377,9 @@ void Backend::chooseCandidate(const QString &releaseMbid) {
     if (m_folderPath.isEmpty() || releaseMbid.isEmpty())
         return;
 
-    m_statusMessage = QStringLiteral("Unifying against selected release...");
+    m_identifyActive = true;
+    m_taggingStage = QStringLiteral("Fetching MusicBrainz release details…");
+    m_statusMessage = m_taggingStage;
     emit stateChanged();
 
     runCoreJson({QStringLiteral("identify"), m_folderPath, QStringLiteral("--release-mbid"), releaseMbid,
@@ -313,45 +388,113 @@ void Backend::chooseCandidate(const QString &releaseMbid) {
 }
 
 void Backend::handleIdentifyResult(const QJsonDocument &doc, const QString &err) {
+    m_identifyActive = false;
+    m_taggingStage.clear();
+
     if (!err.isEmpty()) {
-        m_statusMessage = err;
+        m_statusMessage = cleanHumanMessage(err);
         return;
     }
 
     const QJsonObject root = doc.object();
     const QJsonObject decision = root.value(QStringLiteral("decision")).toObject();
     m_identifyDecision = decision.value(QStringLiteral("decision")).toString();
-    m_identifyReason = decision.value(QStringLiteral("reason")).toString();
+    m_identifyReason = cleanHumanMessage(decision.value(QStringLiteral("reason")).toString());
 
     m_candidates.clear();
+    m_focusedCandidateIndex = -1;
     const auto appendCandidate = [this](const QJsonObject &scored) {
         const QJsonObject c = scored.value(QStringLiteral("candidate")).toObject();
+        const QString mbid = c.value(QStringLiteral("release_mbid")).toString();
+        const QString title = c.value(QStringLiteral("title")).toString();
+        const QString artist = c.value(QStringLiteral("album_artist")).toString();
+        const QString date = c.value(QStringLiteral("date")).toString();
+        const QString country = c.value(QStringLiteral("country")).toString();
+        const QString status = c.value(QStringLiteral("status")).toString();
+        const QString primaryType = c.value(QStringLiteral("primary_type")).toString();
+        const int discCount = qMax(1, c.value(QStringLiteral("disc_count")).toInt(1));
+        int trackCount = scored.value(QStringLiteral("track_count")).toInt(-1);
+        if (trackCount < 0)
+            trackCount = c.value(QStringLiteral("tracks")).toArray().size();
+
+        QString coverUrl = scored.value(QStringLiteral("cover_url")).toString();
+        if (coverUrl.isEmpty() && !mbid.isEmpty())
+            coverUrl = QStringLiteral("https://coverartarchive.org/release/%1/front-500").arg(mbid);
+
+        QString mbUrl = scored.value(QStringLiteral("musicbrainz_url")).toString();
+        if (mbUrl.isEmpty() && !mbid.isEmpty())
+            mbUrl = QStringLiteral("https://musicbrainz.org/release/%1").arg(mbid);
+
+        QStringList sampleTracks;
+        const QJsonArray stArr = scored.value(QStringLiteral("sample_tracks")).toArray();
+        for (const QJsonValue &sv : stArr) {
+            const QString s = sv.toString().trimmed();
+            if (!s.isEmpty())
+                sampleTracks.append(s);
+        }
+        if (sampleTracks.isEmpty()) {
+            const QJsonArray trArr = c.value(QStringLiteral("tracks")).toArray();
+            for (int i = 0; i < qMin(6, trArr.size()); ++i) {
+                const QJsonObject t = trArr[i].toObject();
+                sampleTracks.append(QStringLiteral("%1. %2")
+                                        .arg(t.value(QStringLiteral("track_number")).toInt(i + 1), 2, 10, QChar('0'))
+                                        .arg(t.value(QStringLiteral("title")).toString()));
+            }
+        }
+
+        QStringList metaParts;
+        if (!primaryType.isEmpty())
+            metaParts.append(primaryType);
+        if (!status.isEmpty())
+            metaParts.append(status);
+        if (trackCount > 0)
+            metaParts.append(QStringLiteral("%1 tracks").arg(trackCount));
+        if (discCount > 1)
+            metaParts.append(QStringLiteral("%1 discs").arg(discCount));
+        if (!country.isEmpty())
+            metaParts.append(country);
+
         QVariantMap row;
-        row[QStringLiteral("releaseMbid")] = c.value(QStringLiteral("release_mbid")).toString();
-        row[QStringLiteral("title")] = c.value(QStringLiteral("title")).toString();
-        row[QStringLiteral("artist")] = c.value(QStringLiteral("album_artist")).toString();
-        row[QStringLiteral("date")] = c.value(QStringLiteral("date")).toString();
-        row[QStringLiteral("status")] = c.value(QStringLiteral("status")).toString();
+        row[QStringLiteral("releaseMbid")] = mbid;
+        row[QStringLiteral("title")] = title;
+        row[QStringLiteral("artist")] = artist;
+        row[QStringLiteral("date")] = date;
+        row[QStringLiteral("country")] = country;
+        row[QStringLiteral("status")] = status;
+        row[QStringLiteral("primaryType")] = primaryType;
+        row[QStringLiteral("trackCount")] = trackCount;
+        row[QStringLiteral("discCount")] = discCount;
         row[QStringLiteral("score")] = scored.value(QStringLiteral("score")).toInt();
+        row[QStringLiteral("coverUrl")] = coverUrl;
+        row[QStringLiteral("musicbrainzUrl")] = mbUrl;
+        row[QStringLiteral("sampleTracks")] = sampleTracks;
+        row[QStringLiteral("sampleTracksText")] = sampleTracks.mid(0, 4).join(QStringLiteral("  ·  "));
+        row[QStringLiteral("metaSummary")] = metaParts.join(QStringLiteral(" · "));
         m_candidates.append(row);
     };
 
     if (m_identifyDecision == QLatin1String("ambiguous")) {
         for (const QJsonValue &v : decision.value(QStringLiteral("candidates")).toArray())
             appendCandidate(v.toObject());
+        if (!m_candidates.isEmpty())
+            m_focusedCandidateIndex = 0;
     } else if (m_identifyDecision == QLatin1String("selected")) {
         appendCandidate(decision.value(QStringLiteral("chosen")).toObject());
         for (const QJsonValue &v : decision.value(QStringLiteral("alternatives")).toArray())
             appendCandidate(v.toObject());
+        if (!m_candidates.isEmpty())
+            m_focusedCandidateIndex = 0;
     }
 
     m_tagPreview.clear();
     m_unmatchedFiles.clear();
     m_missingTracks.clear();
     m_coverUrl.clear();
+    m_musicBrainzUrl.clear();
     m_albumTitle.clear();
     m_albumArtist.clear();
     m_albumYear.clear();
+    m_albumMeta.clear();
     m_planJsonPath.clear();
 
     const QJsonValue planVal = root.value(QStringLiteral("plan"));
@@ -362,6 +505,14 @@ void Backend::handleIdentifyResult(const QJsonDocument &doc, const QString &err)
         const int yr = plan.value(QStringLiteral("year")).toInt();
         m_albumYear = yr > 0 ? QString::number(yr) : QString();
         m_coverUrl = plan.value(QStringLiteral("cover_art_url")).toString();
+        m_musicBrainzUrl = plan.value(QStringLiteral("musicbrainz_url")).toString();
+        if (m_musicBrainzUrl.isEmpty()) {
+            const QString rmbid = plan.value(QStringLiteral("release_mbid")).toString();
+            if (!rmbid.isEmpty())
+                m_musicBrainzUrl = QStringLiteral("https://musicbrainz.org/release/%1").arg(rmbid);
+        }
+        if (!m_candidates.isEmpty())
+            m_albumMeta = m_candidates.first().toMap().value(QStringLiteral("metaSummary")).toString();
 
         for (const QJsonValue &v : plan.value(QStringLiteral("file_plans")).toArray()) {
             const QJsonObject fp = v.toObject();
@@ -404,7 +555,7 @@ void Backend::handleIdentifyResult(const QJsonDocument &doc, const QString &err)
     const QJsonArray warnings = root.value(QStringLiteral("warnings")).toArray();
     m_identifyWarnings.clear();
     for (const QJsonValue &w : warnings) {
-        const QString s = w.toString().trimmed();
+        const QString s = cleanHumanMessage(w.toString());
         if (!s.isEmpty())
             m_identifyWarnings.append(s);
     }
@@ -421,14 +572,18 @@ void Backend::applyTags() {
     if (!canApplyTags())
         return;
 
-    m_statusMessage = QStringLiteral("Applying canonical tags...");
+    m_applyTagsActive = true;
+    m_taggingStage = QStringLiteral("Writing canonical tags & fetching cover art…");
+    m_statusMessage = m_taggingStage;
     emit stateChanged();
 
     runCoreJson({QStringLiteral("tag-apply"), QStringLiteral("--plan"), m_planJsonPath,
                  QStringLiteral("--confirm"), QStringLiteral("--fetch-cover"), QStringLiteral("--json")},
                 [this](const QJsonDocument &doc, const QString &err) {
+                    m_applyTagsActive = false;
+                    m_taggingStage.clear();
                     if (!err.isEmpty()) {
-                        m_statusMessage = err;
+                        m_statusMessage = cleanHumanMessage(err);
                         return;
                     }
                     const QJsonObject obj = doc.object();
@@ -443,13 +598,17 @@ void Backend::undoTags() {
     if (!canUndoTags())
         return;
 
-    m_statusMessage = QStringLiteral("Restoring original tags...");
+    m_applyTagsActive = true;
+    m_taggingStage = QStringLiteral("Restoring original tags from backup…");
+    m_statusMessage = m_taggingStage;
     emit stateChanged();
 
     runCoreJson({QStringLiteral("tag-undo"), m_lastBackupPath, QStringLiteral("--json")},
                 [this](const QJsonDocument &doc, const QString &err) {
+                    m_applyTagsActive = false;
+                    m_taggingStage.clear();
                     if (!err.isEmpty()) {
-                        m_statusMessage = err;
+                        m_statusMessage = cleanHumanMessage(err);
                         return;
                     }
                     m_lastBackupPath.clear();

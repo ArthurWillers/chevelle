@@ -490,7 +490,7 @@ ApplicationWindow {
                             spacing: 20
 
                             Rectangle {
-                                Layout.preferredWidth: 272
+                                Layout.preferredWidth: 276
                                 Layout.fillHeight: true
                                 radius: Math.max(4, theme.radius)
                                 color: win.surfaceBg
@@ -500,7 +500,7 @@ ApplicationWindow {
                                 ColumnLayout {
                                     anchors.fill: parent
                                     anchors.margins: 16
-                                    spacing: 12
+                                    spacing: 10
 
                                     Rectangle {
                                         Layout.fillWidth: true
@@ -509,26 +509,64 @@ ApplicationWindow {
                                         color: theme.background
                                         border.color: win.borderCol
                                         border.width: 1
+                                        clip: true
 
                                         Image {
+                                            id: albumCoverImage
+                                            objectName: "albumCoverImage"
                                             anchors.fill: parent
                                             anchors.margins: 4
+                                            asynchronous: true
+                                            cache: true
                                             fillMode: Image.PreserveAspectFit
-                                            source: backend.coverUrl
-                                            visible: backend.coverUrl !== ""
+                                            source: backend.activeCoverUrl
+                                            visible: backend.activeCoverUrl !== "" && status === Image.Ready
+                                        }
+
+                                        ColumnLayout {
+                                            anchors.centerIn: parent
+                                            spacing: 8
+                                            visible: backend.activeCoverUrl !== "" && albumCoverImage.status === Image.Loading
+
+                                            BusyIndicator {
+                                                Layout.alignment: Qt.AlignHCenter
+                                                running: parent.visible
+                                                implicitWidth: 28
+                                                implicitHeight: 28
+                                            }
+
+                                            Label {
+                                                Layout.alignment: Qt.AlignHCenter
+                                                text: qsTr("Loading cover art…")
+                                                font.pixelSize: 11
+                                                color: win.mutedCol
+                                            }
                                         }
 
                                         Label {
                                             anchors.centerIn: parent
-                                            visible: backend.coverUrl === ""
-                                            text: qsTr("No cover art")
+                                            width: parent.width - 24
+                                            horizontalAlignment: Text.AlignHCenter
+                                            wrapMode: Text.Wrap
+                                            visible: backend.activeCoverUrl === "" || albumCoverImage.status === Image.Error
+                                            text: backend.activeCoverUrl !== "" ? qsTr("No cover art available") : qsTr("No cover art")
+                                            font.pixelSize: 12
                                             color: win.mutedCol
                                         }
                                     }
 
                                     Label {
                                         Layout.fillWidth: true
-                                        text: backend.albumTitle !== "" ? backend.albumTitle : qsTr("No album selected")
+                                        visible: backend.previewingCandidate
+                                        text: qsTr("Previewing candidate")
+                                        font.pixelSize: 11
+                                        font.bold: true
+                                        color: theme.accent
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        text: backend.activeAlbumTitle !== "" ? backend.activeAlbumTitle : qsTr("No album selected")
                                         font.pixelSize: 15
                                         font.bold: true
                                         wrapMode: Text.Wrap
@@ -536,11 +574,32 @@ ApplicationWindow {
 
                                     Label {
                                         Layout.fillWidth: true
-                                        text: backend.albumArtist !== ""
-                                              ? (backend.albumYear !== "" ? backend.albumArtist + " (" + backend.albumYear + ")" : backend.albumArtist)
-                                              : ""
+                                        visible: backend.activeAlbumArtist !== ""
+                                        text: backend.activeAlbumYear !== ""
+                                              ? backend.activeAlbumArtist + " (" + backend.activeAlbumYear + ")"
+                                              : backend.activeAlbumArtist
+                                        font.pixelSize: 12
                                         color: win.mutedCol
                                         wrapMode: Text.Wrap
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: backend.activeAlbumMeta !== ""
+                                        text: backend.activeAlbumMeta
+                                        font.pixelSize: 11
+                                        color: win.mutedCol
+                                        wrapMode: Text.Wrap
+                                    }
+
+                                    Button {
+                                        objectName: "openMusicBrainzButton"
+                                        Layout.fillWidth: true
+                                        visible: backend.activeMusicBrainzUrl !== ""
+                                        text: qsTr("Open on MusicBrainz")
+                                        Material.roundedScale: theme.radius
+                                        focusPolicy: Qt.NoFocus
+                                        onClicked: Qt.openUrlExternally(backend.activeMusicBrainzUrl)
                                     }
 
                                     Label {
@@ -548,6 +607,7 @@ ApplicationWindow {
                                         visible: backend.unmatchedFiles.length > 0
                                         text: qsTr("%Ln unmatched files", "", backend.unmatchedFiles.length)
                                         color: theme.colors.red || theme.accent
+                                        font.pixelSize: 12
                                         font.bold: true
                                     }
 
@@ -556,6 +616,7 @@ ApplicationWindow {
                                         visible: backend.missingTracks.length > 0
                                         text: qsTr("%Ln missing tracks", "", backend.missingTracks.length)
                                         color: theme.colors.yellow || theme.accent
+                                        font.pixelSize: 12
                                         font.bold: true
                                     }
 
@@ -597,7 +658,40 @@ ApplicationWindow {
                                 Layout.fillHeight: true
                                 spacing: 12
 
-                                // Visible warnings & decision reason banner (e.g. missing fpcalc / acoustid_api_key)
+                                // Active progress bar & stage label for Identify / Apply Tags
+                                Rectangle {
+                                    objectName: "taggingProgressBar"
+                                    Layout.fillWidth: true
+                                    visible: backend.identifyActive || backend.applyTagsActive
+                                    implicitHeight: progressCol.implicitHeight + 20
+                                    radius: Math.max(4, theme.radius)
+                                    color: win.surfaceBg
+                                    border.color: theme.accent
+                                    border.width: 1
+
+                                    ColumnLayout {
+                                        id: progressCol
+                                        anchors.fill: parent
+                                        anchors.margins: 10
+                                        spacing: 8
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: backend.taggingStage !== "" ? backend.taggingStage : backend.statusMessage
+                                            font.pixelSize: 12
+                                            font.bold: true
+                                            color: theme.foreground
+                                            elide: Text.ElideRight
+                                        }
+
+                                        ProgressBar {
+                                            Layout.fillWidth: true
+                                            indeterminate: true
+                                        }
+                                    }
+                                }
+
+                                // Visible warnings & decision reason banner (e.g. missing fpcalc / invalid acoustid_api_key)
                                 Rectangle {
                                     objectName: "identifyBanner"
                                     Layout.fillWidth: true
@@ -647,55 +741,157 @@ ApplicationWindow {
                                     }
                                 }
 
-                                Label {
+                                // Candidate selection takes full remaining height when ambiguous (no empty preview pane below)
+                                ColumnLayout {
                                     Layout.fillWidth: true
-                                    visible: backend.candidates.length > 0 && backend.identifyDecision === "ambiguous"
-                                    text: qsTr("Multiple albums found — choose the canonical release")
-                                    font.bold: true
-                                    color: theme.accent
-                                }
+                                    Layout.fillHeight: true
+                                    visible: backend.identifyDecision === "ambiguous" && backend.candidates.length > 0
+                                    spacing: 8
 
-                                ListView {
-                                    objectName: "candidateList"
-                                    Layout.fillWidth: true
-                                    Layout.preferredHeight: backend.identifyDecision === "ambiguous" ? 168 : 0
-                                    visible: backend.identifyDecision === "ambiguous"
-                                    clip: true
-                                    model: backend.candidates
-                                    spacing: 6
-                                    delegate: Rectangle {
-                                        required property var modelData
-                                        width: ListView.view.width
-                                        height: 44
-                                        radius: Math.max(4, theme.radius)
-                                        color: win.surfaceBg
-                                        border.color: win.borderCol
-                                        border.width: 1
+                                    RowLayout {
+                                        Layout.fillWidth: true
+                                        spacing: 12
 
-                                        RowLayout {
-                                            anchors.fill: parent
-                                            anchors.leftMargin: 14
-                                            anchors.rightMargin: 10
-                                            spacing: 12
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: qsTr("Multiple albums found — choose the canonical release")
+                                            font.pixelSize: 13
+                                            font.bold: true
+                                            color: theme.accent
+                                            elide: Text.ElideRight
+                                        }
 
-                                            Label {
-                                                Layout.fillWidth: true
-                                                text: modelData.title + " — " + modelData.artist + " (" + modelData.date + ")"
-                                                elide: Text.ElideRight
+                                        Label {
+                                            text: qsTr("%1 candidates — click to inspect cover & details, Select to confirm").arg(backend.candidates.length)
+                                            font.pixelSize: 11
+                                            color: win.mutedCol
+                                        }
+                                    }
+
+                                    ListView {
+                                        objectName: "candidateList"
+                                        Layout.fillWidth: true
+                                        Layout.fillHeight: true
+                                        clip: true
+                                        model: backend.candidates
+                                        spacing: 8
+                                        boundsBehavior: Flickable.StopAtBounds
+                                        ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+
+                                        delegate: Rectangle {
+                                            required property var modelData
+                                            required property int index
+                                            property bool isFocused: backend.focusedCandidateIndex === index
+                                            width: ListView.view.width - 6
+                                            implicitHeight: candCol.implicitHeight + 20
+                                            radius: Math.max(4, theme.radius)
+                                            color: isFocused ? win.elevatedBg : win.surfaceBg
+                                            border.color: isFocused ? theme.accent : win.borderCol
+                                            border.width: 1
+
+                                            MouseArea {
+                                                anchors.fill: parent
+                                                hoverEnabled: true
+                                                cursorShape: Qt.PointingHandCursor
+                                                onClicked: backend.focusCandidate(index)
                                             }
-                                            Button {
-                                                text: qsTr("Select")
-                                                Material.roundedScale: theme.radius
-                                                focusPolicy: Qt.NoFocus
-                                                onClicked: backend.chooseCandidate(modelData.releaseMbid)
+
+                                            RowLayout {
+                                                anchors.fill: parent
+                                                anchors.margins: 12
+                                                spacing: 12
+
+                                                ColumnLayout {
+                                                    id: candCol
+                                                    Layout.fillWidth: true
+                                                    spacing: 4
+
+                                                    RowLayout {
+                                                        Layout.fillWidth: true
+                                                        spacing: 8
+
+                                                        Label {
+                                                            Layout.fillWidth: true
+                                                            text: modelData.title
+                                                            font.pixelSize: 13
+                                                            font.bold: true
+                                                            color: theme.foreground
+                                                            elide: Text.ElideRight
+                                                        }
+
+                                                        Label {
+                                                            text: qsTr("Score %1").arg(modelData.score)
+                                                            font.family: "monospace"
+                                                            font.pixelSize: 11
+                                                            font.bold: true
+                                                            color: isFocused ? theme.accent : win.mutedCol
+                                                        }
+                                                    }
+
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        text: {
+                                                            var parts = [];
+                                                            if (modelData.artist) parts.push(modelData.artist);
+                                                            if (modelData.date) parts.push(modelData.date);
+                                                            if (modelData.metaSummary) parts.push(modelData.metaSummary);
+                                                            return parts.join("  ·  ");
+                                                        }
+                                                        font.pixelSize: 11
+                                                        color: win.mutedCol
+                                                        elide: Text.ElideRight
+                                                    }
+
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        visible: modelData.sampleTracksText !== ""
+                                                        text: modelData.sampleTracksText
+                                                        font.pixelSize: 11
+                                                        color: theme.foreground
+                                                        opacity: 0.72
+                                                        elide: Text.ElideRight
+                                                    }
+                                                }
+
+                                                RowLayout {
+                                                    Layout.alignment: Qt.AlignVCenter
+                                                    spacing: 6
+
+                                                    Button {
+                                                        visible: modelData.musicbrainzUrl !== ""
+                                                        text: qsTr("MusicBrainz ↗")
+                                                        Material.roundedScale: theme.radius
+                                                        focusPolicy: Qt.NoFocus
+                                                        onClicked: Qt.openUrlExternally(modelData.musicbrainzUrl)
+                                                    }
+
+                                                    Button {
+                                                        id: candSelectBtn
+                                                        text: qsTr("Select")
+                                                        highlighted: isFocused
+                                                        enabled: !backend.busy
+                                                        Material.roundedScale: theme.radius
+                                                        focusPolicy: Qt.NoFocus
+                                                        onClicked: backend.chooseCandidate(modelData.releaseMbid)
+                                                        contentItem: Label {
+                                                            text: candSelectBtn.text
+                                                            font: candSelectBtn.font
+                                                            color: candSelectBtn.highlighted ? theme.accentForeground : theme.foreground
+                                                            horizontalAlignment: Text.AlignHCenter
+                                                            verticalAlignment: Text.AlignVCenter
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }
                                 }
 
+                                // Before / After Preview (hidden while picking from ambiguous candidates)
                                 Rectangle {
                                     Layout.fillWidth: true
                                     Layout.fillHeight: true
+                                    visible: !(backend.identifyDecision === "ambiguous" && backend.candidates.length > 0)
                                     radius: Math.max(4, theme.radius)
                                     color: win.surfaceBg
                                     border.color: win.borderCol
@@ -725,6 +921,7 @@ ApplicationWindow {
                                                 anchors.fill: parent
                                                 clip: true
                                                 model: backend.tagPreview
+                                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                                                 delegate: Rectangle {
                                                     required property var modelData
                                                     width: ListView.view.width
@@ -756,8 +953,17 @@ ApplicationWindow {
 
                                             Label {
                                                 anchors.centerIn: parent
-                                                visible: previewList.count === 0
-                                                text: qsTr("Press I to identify the collection")
+                                                width: parent.width - 48
+                                                horizontalAlignment: Text.AlignHCenter
+                                                wrapMode: Text.Wrap
+                                                visible: previewList.count === 0 && !backend.identifyActive
+                                                text: {
+                                                    if (backend.identifyDecision === "selected")
+                                                        return qsTr("No matching tracks found for this release.");
+                                                    if (backend.identifyDecision !== "" || backend.identifyWarnings.length > 0)
+                                                        return qsTr("Identification finished with warnings — adjust Settings or try again.");
+                                                    return qsTr("Press I to identify the collection");
+                                                }
                                                 color: win.mutedCol
                                             }
                                         }

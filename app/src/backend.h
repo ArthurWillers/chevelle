@@ -32,14 +32,25 @@ class Backend : public QObject {
     Q_PROPERTY(QString identifyDecision READ identifyDecision NOTIFY stateChanged)
     Q_PROPERTY(QString identifyReason READ identifyReason NOTIFY stateChanged)
     Q_PROPERTY(QStringList identifyWarnings READ identifyWarnings NOTIFY stateChanged)
+    Q_PROPERTY(bool identifyActive READ identifyActive NOTIFY stateChanged)
+    Q_PROPERTY(bool applyTagsActive READ applyTagsActive NOTIFY stateChanged)
+    Q_PROPERTY(QString taggingStage READ taggingStage NOTIFY stateChanged)
     Q_PROPERTY(QVariantList candidates READ candidates NOTIFY stateChanged)
+    Q_PROPERTY(int focusedCandidateIndex READ focusedCandidateIndex NOTIFY stateChanged)
+    Q_PROPERTY(bool previewingCandidate READ previewingCandidate NOTIFY stateChanged)
     Q_PROPERTY(QVariantList tagPreview READ tagPreview NOTIFY stateChanged)
     Q_PROPERTY(QStringList unmatchedFiles READ unmatchedFiles NOTIFY stateChanged)
     Q_PROPERTY(QStringList missingTracks READ missingTracks NOTIFY stateChanged)
     Q_PROPERTY(QString coverUrl READ coverUrl NOTIFY stateChanged)
+    Q_PROPERTY(QString activeCoverUrl READ activeCoverUrl NOTIFY stateChanged)
+    Q_PROPERTY(QString activeMusicBrainzUrl READ activeMusicBrainzUrl NOTIFY stateChanged)
     Q_PROPERTY(QString albumTitle READ albumTitle NOTIFY stateChanged)
     Q_PROPERTY(QString albumArtist READ albumArtist NOTIFY stateChanged)
     Q_PROPERTY(QString albumYear READ albumYear NOTIFY stateChanged)
+    Q_PROPERTY(QString activeAlbumTitle READ activeAlbumTitle NOTIFY stateChanged)
+    Q_PROPERTY(QString activeAlbumArtist READ activeAlbumArtist NOTIFY stateChanged)
+    Q_PROPERTY(QString activeAlbumYear READ activeAlbumYear NOTIFY stateChanged)
+    Q_PROPERTY(QString activeAlbumMeta READ activeAlbumMeta NOTIFY stateChanged)
     Q_PROPERTY(bool canApplyTags READ canApplyTags NOTIFY stateChanged)
     Q_PROPERTY(bool canUndoTags READ canUndoTags NOTIFY stateChanged)
 
@@ -107,14 +118,25 @@ public:
     QString identifyDecision() const { return m_identifyDecision; }
     QString identifyReason() const { return m_identifyReason; }
     QStringList identifyWarnings() const { return m_identifyWarnings; }
+    bool identifyActive() const { return m_identifyActive; }
+    bool applyTagsActive() const { return m_applyTagsActive; }
+    QString taggingStage() const { return m_taggingStage; }
     QVariantList candidates() const { return m_candidates; }
+    int focusedCandidateIndex() const { return m_focusedCandidateIndex; }
+    bool previewingCandidate() const;
     QVariantList tagPreview() const { return m_tagPreview; }
     QStringList unmatchedFiles() const { return m_unmatchedFiles; }
     QStringList missingTracks() const { return m_missingTracks; }
     QString coverUrl() const { return m_coverUrl; }
+    QString activeCoverUrl() const;
+    QString activeMusicBrainzUrl() const;
     QString albumTitle() const { return m_albumTitle; }
     QString albumArtist() const { return m_albumArtist; }
     QString albumYear() const { return m_albumYear; }
+    QString activeAlbumTitle() const;
+    QString activeAlbumArtist() const;
+    QString activeAlbumYear() const;
+    QString activeAlbumMeta() const;
     bool canApplyTags() const { return !m_planJsonPath.isEmpty() && !m_tagPreview.isEmpty(); }
     bool canUndoTags() const { return !m_lastBackupPath.isEmpty(); }
 
@@ -168,6 +190,7 @@ public:
     Q_INVOKABLE void pickUsbFolder();
     Q_INVOKABLE void refreshDrives();
     Q_INVOKABLE void identifyCollection();
+    Q_INVOKABLE void focusCandidate(int index);
     Q_INVOKABLE void chooseCandidate(const QString &releaseMbid);
     Q_INVOKABLE void applyTags();
     Q_INVOKABLE void undoTags();
@@ -224,14 +247,20 @@ private:
     QString m_identifyDecision;
     QString m_identifyReason;
     QStringList m_identifyWarnings;
+    bool m_identifyActive = false;
+    bool m_applyTagsActive = false;
+    QString m_taggingStage;
     QVariantList m_candidates;
+    int m_focusedCandidateIndex = -1;
     QVariantList m_tagPreview;
     QStringList m_unmatchedFiles;
     QStringList m_missingTracks;
     QString m_coverUrl;
+    QString m_musicBrainzUrl;
     QString m_albumTitle;
     QString m_albumArtist;
     QString m_albumYear;
+    QString m_albumMeta;
     QString m_planJsonPath;
     QString m_lastBackupPath;
 
