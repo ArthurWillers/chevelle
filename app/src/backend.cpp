@@ -44,6 +44,7 @@ QString formatItemStatus(const QString &status, double pct) {
 Backend::Backend(QObject *parent)
     : QObject(parent),
       m_coreBinary(resolveCoreBinary()),
+      m_folderPicker(new PortalFolderPicker(this)),
       m_hasFfmpeg(!QStandardPaths::findExecutable(QStringLiteral("ffmpeg")).isEmpty()),
       m_hasWodim(!QStandardPaths::findExecutable(QStringLiteral("wodim")).isEmpty()),
       m_hasFpcalc(!QStandardPaths::findExecutable(QStringLiteral("fpcalc")).isEmpty()),
@@ -747,6 +748,60 @@ void Backend::cancelDownload() {
 void Backend::openDownloadedInCollection() {
     if (!m_downloadDoneDir.isEmpty())
         openFolder(m_downloadDoneDir);
+}
+
+void Backend::pickCollectionFolder() {
+    if (!m_folderPicker)
+        return;
+    const QString start = m_folderPath.isEmpty() ? QDir::homePath() : m_folderPath;
+    m_folderPicker->pickDirectory(QStringLiteral("Open Audio Folder"), start,
+                                  [this](const QString &path, const QString &err) {
+                                      if (!err.isEmpty()) {
+                                          m_statusMessage = err;
+                                          emit stateChanged();
+                                          return;
+                                      }
+                                      if (!path.isEmpty())
+                                          openFolder(path);
+                                  });
+}
+
+void Backend::pickDownloadFolder() {
+    if (!m_folderPicker)
+        return;
+    const QString start = m_downloadDest.isEmpty() ? QDir::homePath() : m_downloadDest;
+    m_folderPicker->pickDirectory(QStringLiteral("Choose Download Folder"), start,
+                                  [this](const QString &path, const QString &err) {
+                                      if (!err.isEmpty()) {
+                                          m_statusMessage = err;
+                                          emit stateChanged();
+                                          return;
+                                      }
+                                      if (!path.isEmpty()) {
+                                          m_downloadDest = path;
+                                          m_statusMessage = QStringLiteral("Download folder: %1").arg(path);
+                                          emit stateChanged();
+                                      }
+                                  });
+}
+
+void Backend::pickUsbFolder() {
+    if (!m_folderPicker)
+        return;
+    const QString start = m_usbDest.isEmpty() ? QStringLiteral("/run/media") : m_usbDest;
+    m_folderPicker->pickDirectory(QStringLiteral("Choose USB Pendrive Folder"), start,
+                                  [this](const QString &path, const QString &err) {
+                                      if (!err.isEmpty()) {
+                                          m_statusMessage = err;
+                                          emit stateChanged();
+                                          return;
+                                      }
+                                      if (!path.isEmpty()) {
+                                          m_usbDest = path;
+                                          m_statusMessage = QStringLiteral("USB folder: %1").arg(path);
+                                          emit stateChanged();
+                                      }
+                                  });
 }
 
 void Backend::toggleTargetMedia() {

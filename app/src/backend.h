@@ -11,6 +11,8 @@
 #include <QVariantList>
 #include <functional>
 
+#include "folderpicker.h"
+
 class Backend : public QObject {
     Q_OBJECT
     Q_PROPERTY(QString folderPath READ folderPath NOTIFY stateChanged)
@@ -125,8 +127,12 @@ public:
 
     void setCoreBinary(const QString &binaryPath) { m_coreBinary = binaryPath; }
     QString coreBinary() const { return m_coreBinary; }
+    void setFolderPicker(FolderPicker *picker) { m_folderPicker = picker; }
 
     Q_INVOKABLE void openFolder(const QString &path);
+    Q_INVOKABLE void pickCollectionFolder();
+    Q_INVOKABLE void pickDownloadFolder();
+    Q_INVOKABLE void pickUsbFolder();
     Q_INVOKABLE void refreshDrives();
     Q_INVOKABLE void identifyCollection();
     Q_INVOKABLE void chooseCandidate(const QString &releaseMbid);
@@ -161,6 +167,7 @@ private:
     void trackProcess(QProcess *proc);
 
     QString m_coreBinary;
+    QPointer<FolderPicker> m_folderPicker;
     QTemporaryDir m_tempDir;
     int m_runningJobs = 0;
 

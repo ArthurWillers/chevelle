@@ -14,10 +14,24 @@
 #include <QtTest>
 
 #include "backend.h"
+#include "folderpicker.h"
 #include "theme.h"
 #include "translator.h"
 
 namespace {
+
+class FakeFolderPicker : public FolderPicker {
+public:
+    QString nextPath;
+    int calls = 0;
+
+    void pickDirectory(const QString &,
+                       const QString &,
+                       std::function<void(const QString &path, const QString &error)> onResult) override {
+        ++calls;
+        onResult(nextPath, QString());
+    }
+};
 
 bool write(const QString &path, const QByteArray &contents) {
     QFile file(path);
@@ -262,7 +276,17 @@ private slots:
         QCOMPARE(backend.downloadOverallPercent(), 100.0);
         QCOMPARE(backend.downloadItems().at(0).toMap().value("status").toString(), QString("completed"));
 
-        // USB Pendrive mode
+        // USB Pendrive mode + native folder picker injection
+        FakeFolderPicker fakePicker;
+        backend.setFolderPicker(&fakePicker);
+        fakePicker.nextPath = "/tmp/picked_dl";
+        backend.pickDownloadFolder();
+        QCOMPARE(backend.downloadDest(), QString("/tmp/picked_dl"));
+        fakePicker.nextPath = "/tmp/picked_usb";
+        backend.pickUsbFolder();
+        QCOMPARE(backend.usbDest(), QString("/tmp/picked_usb"));
+        QCOMPARE(fakePicker.calls, 2);
+
         backend.toggleTargetMedia();
         QCOMPARE(backend.targetMedia(), QString("usb"));
         QTRY_COMPARE(backend.usbEntries().size(), 1);
@@ -465,6 +489,8 @@ private slots:
         QCoreApplication::installTranslator(&translator);
         Theme theme(dir.path());
         Backend backend;
+        FakeFolderPicker fakePicker;
+        backend.setFolderPicker(&fakePicker);
 
         QQmlApplicationEngine engine;
         QStringList warnings;
@@ -499,12 +525,15 @@ private slots:
         QCOMPARE(button->property("contentItem").value<QQuickItem *>()->property("color").value<QColor>(),
                  theme.accentForeground());
 
-        auto *folderDialog = window->findChild<QObject *>("folderDialog");
-        QVERIFY(folderDialog);
+        // Pressing O invokes the native folder picker via Backend without blocking on a modal dialog.
         QTest::keyClick(window, 'O');
-        QTRY_VERIFY(folderDialog->property("opened").toBool());
-        QTest::keyClick(window, Qt::Key_Escape);
-        QTRY_VERIFY(!folderDialog->property("visible").toBool());
+        QCOMPARE(fakePicker.calls, 1);
+
+        // Sidebar logo tile uses the live theme accent as its border color.
+        auto *logoTile = item(window->contentItem(), "sidebarLogoTile");
+        QVERIFY(logoTile);
+        QCOMPARE(logoTile->property("border").value<QObject *>()->property("color").value<QColor>(),
+                 theme.accent());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');
