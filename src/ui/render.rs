@@ -726,7 +726,7 @@ fn draw_download_view(frame: &mut Frame, app: &App, area: Rect) {
         ]),
         Line::from(Span::styled(
             format!(
-                " Destino: {}  |  [F] Formato: {}  |  [X] Qualidade: {}  |  [S] Rebaixar mesmo assim: [{}]",
+                " Destino: {} | [F] {} | [X] {} | [V] Subpasta: [{}] | [S] Rebaixar: [{}]",
                 dl.dest_dir.display(),
                 dl.format.as_str(),
                 if dl.format.is_lossy() {
@@ -734,6 +734,7 @@ fn draw_download_view(frame: &mut Frame, app: &App, area: Rect) {
                 } else {
                     "lossless"
                 },
+                on_off(dl.create_playlist_subfolder),
                 on_off(!dl.skip_existing)
             ),
             Style::default().fg(t.muted),
@@ -766,10 +767,10 @@ fn draw_download_view(frame: &mut Frame, app: &App, area: Rect) {
                 .map(|e| format!(" · ETA {e}"))
                 .unwrap_or_default(),
         )
-    } else if dl.finished_dir.is_some() {
+    } else if let Some(ref saved) = dl.finished_dir {
         format!(
             "Concluido (100%) — [L] abrir pasta na Colecao ({})",
-            dl.dest_dir.display()
+            saved.display()
         )
     } else if let Some(ref p) = dl.probe {
         format!(

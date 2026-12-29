@@ -44,6 +44,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString downloadFormat READ downloadFormat NOTIFY stateChanged)
     Q_PROPERTY(QString downloadDest READ downloadDest NOTIFY stateChanged)
     Q_PROPERTY(bool forceRedownload READ forceRedownload NOTIFY stateChanged)
+    Q_PROPERTY(bool createPlaylistSubfolder READ createPlaylistSubfolder NOTIFY stateChanged)
     Q_PROPERTY(QVariantList downloadItems READ downloadItems NOTIFY stateChanged)
     Q_PROPERTY(int downloadSelectedCount READ downloadSelectedCount NOTIFY stateChanged)
     Q_PROPERTY(bool allDownloadItemsSelected READ allDownloadItemsSelected NOTIFY stateChanged)
@@ -100,6 +101,7 @@ public:
     QString downloadFormat() const { return m_downloadFormat; }
     QString downloadDest() const { return m_downloadDest; }
     bool forceRedownload() const { return m_forceRedownload; }
+    bool createPlaylistSubfolder() const { return m_createPlaylistSubfolder; }
     QVariantList downloadItems() const { return m_downloadItems; }
     int downloadSelectedCount() const;
     bool allDownloadItemsSelected() const;
@@ -136,6 +138,7 @@ public:
     Q_INVOKABLE void selectAllDownloadItems(bool selected);
     Q_INVOKABLE void cycleDownloadFormat();
     Q_INVOKABLE void toggleForceRedownload();
+    Q_INVOKABLE void togglePlaylistSubfolder();
     Q_INVOKABLE void startDownload(const QString &url, const QString &destDir);
     Q_INVOKABLE void cancelDownload();
     Q_INVOKABLE void openDownloadedInCollection();
@@ -187,9 +190,11 @@ private:
     QString m_lastBackupPath;
 
     QString m_downloadTitle;
+    bool m_downloadIsPlaylist = false;
     QString m_downloadFormat = QStringLiteral("mp3");
     QString m_downloadDest;
     bool m_forceRedownload = false;
+    bool m_createPlaylistSubfolder = true;
     QVariantList m_downloadItems;
     bool m_downloadActive = false;
     double m_downloadOverallPercent = 0.0;

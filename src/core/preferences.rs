@@ -30,6 +30,8 @@ pub struct Preferences {
     pub download_dir: Option<PathBuf>,
     /// Skip already-downloaded items using a download archive.
     pub download_skip_existing: bool,
+    /// Create a sanitized subfolder named after the playlist inside download_dir (default: true).
+    pub download_playlist_subfolder: bool,
     /// Optional browser name for `--cookies-from-browser` (only used when explicitly set by user).
     pub download_cookies_browser: Option<String>,
 }
@@ -51,6 +53,7 @@ impl Default for Preferences {
             download_quality: AudioQuality::K320,
             download_dir: None,
             download_skip_existing: true,
+            download_playlist_subfolder: true,
             download_cookies_browser: None,
         }
     }

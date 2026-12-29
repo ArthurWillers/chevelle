@@ -454,6 +454,7 @@ void Backend::probeDownload(const QString &url, const QString &destDir) {
     m_downloadDoneDir.clear();
     m_downloadItems.clear();
     m_downloadTitle.clear();
+    m_downloadIsPlaylist = false;
     m_downloadOverallPercent = 0.0;
     m_downloadCurrentItem = 0;
     m_downloadTotalItems = 0;
@@ -462,7 +463,15 @@ void Backend::probeDownload(const QString &url, const QString &destDir) {
     m_statusMessage = QStringLiteral("Loading playlist metadata via yt-dlp...");
     emit stateChanged();
 
-    runCoreJson({QStringLiteral("download-probe"), cleaned, QStringLiteral("--dest"), targetDir, QStringLiteral("--json")},
+    QStringList probeArgs = {
+        QStringLiteral("download-probe"), cleaned,
+        QStringLiteral("--dest"), targetDir,
+        QStringLiteral("--json")
+    };
+    if (!m_createPlaylistSubfolder)
+        probeArgs << QStringLiteral("--no-playlist-subfolder");
+
+    runCoreJson(probeArgs,
                 [this](const QJsonDocument &doc, const QString &err) {
                     if (!err.isEmpty()) {
                         m_downloadError = err;
@@ -471,6 +480,7 @@ void Backend::probeDownload(const QString &url, const QString &destDir) {
                     }
                     const QJsonObject obj = doc.object();
                     m_downloadTitle = obj.value(QStringLiteral("title")).toString();
+                    m_downloadIsPlaylist = obj.value(QStringLiteral("is_playlist")).toBool();
                     QVariantList items;
                     int alreadyCount = 0;
                     for (const QJsonValue &v : obj.value(QStringLiteral("items")).toArray()) {
@@ -543,6 +553,11 @@ void Backend::cycleDownloadFormat() {
 
 void Backend::toggleForceRedownload() {
     m_forceRedownload = !m_forceRedownload;
+    emit stateChanged();
+}
+
+void Backend::togglePlaylistSubfolder() {
+    m_createPlaylistSubfolder = !m_createPlaylistSubfolder;
     emit stateChanged();
 }
 
@@ -712,6 +727,10 @@ void Backend::startDownload(const QString &url, const QString &destDir) {
         args << QStringLiteral("--force-redownload");
     else
         args << QStringLiteral("--skip-existing");
+    if (!m_createPlaylistSubfolder)
+        args << QStringLiteral("--no-playlist-subfolder");
+    else if (m_downloadIsPlaylist && !m_downloadTitle.isEmpty())
+        args << QStringLiteral("--playlist-title") << m_downloadTitle;
     proc->start(m_coreBinary, args);
 }
 

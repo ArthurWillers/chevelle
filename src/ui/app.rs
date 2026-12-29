@@ -12,7 +12,7 @@ use crate::core::burner::{BurnOptions, BurnPhase, BurnStatus, Burner, DriveInfo,
 use crate::core::converter::{ConversionStatus, Converter};
 use crate::core::downloader::{
     AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader, ItemDownloadStatus,
-    ProbeResult, mark_downloaded_items, resolve_download_dir,
+    ProbeResult, effective_download_dir, mark_downloaded_items, resolve_download_dir,
 };
 use crate::core::metadata::tagger::{describe_cover_bytes, read_embedded_cover};
 use crate::core::preferences::Preferences;
@@ -90,6 +90,7 @@ pub struct DownloadPaneState {
     pub format: AudioFormat,
     pub quality: AudioQuality,
     pub skip_existing: bool,
+    pub create_playlist_subfolder: bool,
     pub probing: bool,
     pub probe: Option<ProbeResult>,
     pub selected_items: HashSet<usize>,
@@ -347,6 +348,7 @@ impl App {
         let dl_format = prefs.download_format;
         let dl_quality = prefs.download_quality;
         let dl_skip = prefs.download_skip_existing;
+        let dl_subfolder = prefs.download_playlist_subfolder;
 
         let mut app = Self {
             should_quit: false,
@@ -376,6 +378,7 @@ impl App {
                 format: dl_format,
                 quality: dl_quality,
                 skip_existing: dl_skip,
+                create_playlist_subfolder: dl_subfolder,
                 probing: false,
                 probe: None,
                 selected_items: HashSet::new(),
@@ -1076,6 +1079,10 @@ impl App {
                 KeyCode::Char('s') | KeyCode::Char('S') if !self.download.downloading => {
                     self.download.skip_existing = !self.download.skip_existing;
                 }
+                KeyCode::Char('v') | KeyCode::Char('V') if !self.download.downloading => {
+                    self.download.create_playlist_subfolder =
+                        !self.download.create_playlist_subfolder;
+                }
                 KeyCode::Char('c') | KeyCode::Char('C') | KeyCode::Esc
                     if self.download.downloading =>
                 {
@@ -1132,7 +1139,23 @@ impl App {
                     let fmt = self.download.format;
                     let qual = self.download.quality;
                     let skip = self.download.skip_existing;
-                    self.spawn_download_run(url, dest, fmt, qual, skip, Some(indices));
+                    let subfolder = self.download.create_playlist_subfolder;
+                    let pl_title = self
+                        .download
+                        .probe
+                        .as_ref()
+                        .filter(|p| p.is_playlist)
+                        .map(|p| p.title.clone());
+                    self.spawn_download_run(
+                        url,
+                        dest,
+                        fmt,
+                        qual,
+                        skip,
+                        subfolder,
+                        pl_title,
+                        Some(indices),
+                    );
                 }
                 _ => {}
             }
@@ -1597,13 +1620,20 @@ impl App {
         };
         let cookies = self.prefs.download_cookies_browser.clone();
         let dest_dir = self.download.dest_dir.clone();
+        let use_subfolder = self.download.create_playlist_subfolder;
         let bg_tx = self.bg_tx.clone();
         tokio::spawn(async move {
             let res = dl
                 .probe(&url, cookies.as_deref())
                 .await
                 .map(|mut p| {
-                    mark_downloaded_items(&mut p, &dest_dir);
+                    let eff = effective_download_dir(
+                        &dest_dir,
+                        Some(&p.title),
+                        p.is_playlist,
+                        use_subfolder,
+                    );
+                    mark_downloaded_items(&mut p, &eff);
                     p
                 })
                 .map_err(|e| e.to_string());
@@ -1611,6 +1641,7 @@ impl App {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn spawn_download_run(
         &mut self,
         url: String,
@@ -1618,6 +1649,8 @@ impl App {
         format: AudioFormat,
         quality: AudioQuality,
         skip_existing: bool,
+        create_playlist_subfolder: bool,
+        playlist_title: Option<String>,
         selected_indices: Option<Vec<usize>>,
     ) {
         let dl = match Downloader::new() {
@@ -1629,12 +1662,14 @@ impl App {
             }
         };
         let opts = DownloadOptions {
-            dest_dir: dest_dir.clone(),
+            dest_dir,
             format,
             quality,
             selected_indices,
             skip_existing,
             cookies_from_browser: self.prefs.download_cookies_browser.clone(),
+            create_playlist_subfolder,
+            playlist_title,
         };
         let (cancel_tx, cancel_rx) = watch::channel(false);
         self.active_cancel = Some(cancel_tx);
@@ -2536,6 +2571,8 @@ impl App {
                                 format,
                                 quality,
                                 skip_existing,
+                                true,
+                                None,
                                 indices,
                             );
                             return;

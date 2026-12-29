@@ -43,6 +43,7 @@
   "Overall progress: %1/%2 tracks · %3%": "Samlet fremdrift: %1/%2 spor · %3%",
   "Paste a URL and click Load Playlist to inspect tracks before downloading": "Indsæt en URL og klik på Indlæs liste før download",
   "Playlist download complete (100%)": "Download fuldført (100%)",
+  "Playlist subfolder": "Undermappe til liste",
   "Press I to identify the collection": "Tryk I for at genkende samlingen",
   "Press O to open an audio folder": "Tryk O for at åbne en lydmappe",
   "Quit": "Afslut",

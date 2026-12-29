@@ -147,6 +147,74 @@ pub struct DownloadOptions {
     pub skip_existing: bool,
     /// Optional browser for `--cookies-from-browser` (only set when explicitly configured by user).
     pub cookies_from_browser: Option<String>,
+    /// Create a sanitized subfolder named after the playlist inside `dest_dir` (default: true).
+    #[serde(default = "default_true")]
+    pub create_playlist_subfolder: bool,
+    /// Playlist title (Some only when URL is a playlist; None for single videos).
+    #[serde(default)]
+    pub playlist_title: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// Sanitize a playlist title into a safe single directory name (no `/`, `..`, illegal chars, or edge spaces).
+/// Falls back to `"playlist"` if the sanitized name would be empty.
+pub fn sanitize_folder_name(title: &str) -> String {
+    let mut out = String::with_capacity(title.len());
+    let mut prev_space = false;
+
+    for ch in title.trim().chars() {
+        let is_bad = matches!(
+            ch,
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\0' | '\n' | '\r' | '\t'
+        );
+        if is_bad {
+            if !prev_space && !out.is_empty() {
+                out.push('-');
+                prev_space = true;
+            }
+        } else if ch.is_whitespace() {
+            if !prev_space && !out.is_empty() {
+                out.push(' ');
+                prev_space = true;
+            }
+        } else {
+            out.push(ch);
+            prev_space = false;
+        }
+    }
+
+    // Prevent path traversal sequences like ".."
+    while out.contains("..") {
+        out = out.replace("..", "_");
+    }
+
+    let trimmed = out.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-' || c == '_');
+    let limited: String = trimmed.chars().take(80).collect();
+    let final_name =
+        limited.trim_matches(|c: char| c.is_whitespace() || c == '.' || c == '-' || c == '_');
+    if final_name.is_empty() || !final_name.chars().any(char::is_alphanumeric) {
+        "playlist".to_string()
+    } else {
+        final_name.to_string()
+    }
+}
+
+/// Resolve the effective download directory: appends sanitized playlist subfolder only for playlists
+/// when `create_playlist_subfolder` is enabled; single videos always go directly into `base_dest`.
+pub fn effective_download_dir(
+    base_dest: &Path,
+    playlist_title: Option<&str>,
+    is_playlist: bool,
+    create_playlist_subfolder: bool,
+) -> PathBuf {
+    if is_playlist && create_playlist_subfolder {
+        base_dest.join(sanitize_folder_name(playlist_title.unwrap_or("")))
+    } else {
+        base_dest.to_path_buf()
+    }
 }
 
 /// Per-track download lifecycle state.
@@ -240,9 +308,20 @@ impl Downloader {
         args
     }
 
-    /// Build `yt-dlp` arguments for extracting audio tracks to `opts.dest_dir`.
+    /// Resolve effective destination directory for a `DownloadOptions` instance.
+    pub fn effective_dest(opts: &DownloadOptions) -> PathBuf {
+        effective_download_dir(
+            &opts.dest_dir,
+            opts.playlist_title.as_deref(),
+            opts.playlist_title.is_some(),
+            opts.create_playlist_subfolder,
+        )
+    }
+
+    /// Build `yt-dlp` arguments for extracting audio tracks to the effective destination folder.
     pub fn build_download_args(url: &str, opts: &DownloadOptions) -> Vec<String> {
-        let output_template = opts.dest_dir.join(DEFAULT_OUTPUT_TEMPLATE);
+        let effective_dir = Self::effective_dest(opts);
+        let output_template = effective_dir.join(DEFAULT_OUTPUT_TEMPLATE);
         let mut args = vec![
             "--newline".to_string(),
             "--no-warnings".to_string(),
@@ -279,7 +358,7 @@ impl Downloader {
             args.push("--no-overwrites".to_string());
             args.push("--download-archive".to_string());
             args.push(
-                opts.dest_dir
+                effective_dir
                     .join(ARCHIVE_FILENAME)
                     .to_string_lossy()
                     .into_owned(),
@@ -342,7 +421,8 @@ impl Downloader {
             return Err(ChevelleError::Cancelled);
         }
 
-        tokio::fs::create_dir_all(&opts.dest_dir).await?;
+        let effective_dir = Self::effective_dest(opts);
+        tokio::fs::create_dir_all(&effective_dir).await?;
 
         let args = Self::build_download_args(valid_url, opts);
         let mut cmd = Command::new(&self.ytdlp_bin);
@@ -450,7 +530,7 @@ impl Downloader {
             });
             Ok(DownloadSummary {
                 url: valid_url.to_string(),
-                dest_dir: opts.dest_dir.clone(),
+                dest_dir: effective_dir,
                 format: opts.format,
                 downloaded_files,
             })

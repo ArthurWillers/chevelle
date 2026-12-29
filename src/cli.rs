@@ -267,6 +267,9 @@ pub enum Command {
         /// Optional destination folder to check `.chevelle-downloaded.txt` for already-downloaded items.
         #[arg(long)]
         dest: Option<PathBuf>,
+        /// Do not look inside a playlist-named subfolder when checking `.chevelle-downloaded.txt`.
+        #[arg(long = "no-playlist-subfolder")]
+        no_playlist_subfolder: bool,
         /// Optional browser name for --cookies-from-browser (overrides saved preference).
         #[arg(long = "cookies-from-browser")]
         cookies_from_browser: Option<String>,
@@ -296,6 +299,12 @@ pub enum Command {
         /// Ignore `.chevelle-downloaded.txt` archive and re-download selected items anyway.
         #[arg(long = "force-redownload")]
         force_redownload: bool,
+        /// Disable automatic playlist-named subfolder inside `--dest`.
+        #[arg(long = "no-playlist-subfolder")]
+        no_playlist_subfolder: bool,
+        /// Playlist title (when already probed) used to create the sanitized subfolder.
+        #[arg(long = "playlist-title")]
+        playlist_title: Option<String>,
         /// Optional browser name for --cookies-from-browser.
         #[arg(long = "cookies-from-browser")]
         cookies_from_browser: Option<String>,

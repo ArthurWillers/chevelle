@@ -7,7 +7,8 @@ use crate::cli::Command;
 use crate::core::burner::{BurnOptions, Burner, DriveInfo, disc_wav_paths};
 use crate::core::converter::Converter;
 use crate::core::downloader::{
-    DownloadOptions, DownloadProgress, Downloader, mark_downloaded_items, resolve_download_dir,
+    DownloadOptions, DownloadProgress, Downloader, effective_download_dir, mark_downloaded_items,
+    resolve_download_dir,
 };
 use crate::core::error::ChevelleError;
 use crate::core::metadata::canonical::AlbumTagPlan;
@@ -403,18 +404,26 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
         Command::DownloadProbe {
             url,
             dest,
+            no_playlist_subfolder,
             cookies_from_browser,
             json,
         } => {
             let dl = Downloader::new()?;
             let cookies = cookies_from_browser.or(prefs.download_cookies_browser);
             let mut result = dl.probe(&url, cookies.as_deref()).await?;
-            let dest_dir = resolve_download_dir(
+            let base_dest = resolve_download_dir(
                 dest.as_deref(),
                 prefs.download_dir.as_deref(),
                 prefs.source_path.as_deref(),
             );
-            mark_downloaded_items(&mut result, &dest_dir);
+            let use_subfolder = !no_playlist_subfolder && prefs.download_playlist_subfolder;
+            let effective_dest = effective_download_dir(
+                &base_dest,
+                Some(&result.title),
+                result.is_playlist,
+                use_subfolder,
+            );
+            mark_downloaded_items(&mut result, &effective_dest);
             if json {
                 print_json(&result)?;
             } else {
@@ -452,6 +461,8 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
             items,
             skip_existing,
             force_redownload,
+            no_playlist_subfolder,
+            playlist_title,
             cookies_from_browser,
             progress_json,
             json,
@@ -462,6 +473,22 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                 prefs.download_dir.as_deref(),
                 prefs.source_path.as_deref(),
             );
+            let create_playlist_subfolder =
+                !no_playlist_subfolder && prefs.download_playlist_subfolder;
+            let cookies = cookies_from_browser.or(prefs.download_cookies_browser);
+            let resolved_playlist_title = if create_playlist_subfolder {
+                match playlist_title.filter(|s| !s.trim().is_empty()) {
+                    Some(t) => Some(t),
+                    None => dl
+                        .probe(&url, cookies.as_deref())
+                        .await
+                        .ok()
+                        .filter(|p| p.is_playlist)
+                        .map(|p| p.title),
+                }
+            } else {
+                None
+            };
             let selected_indices = match items {
                 Some(raw) if !raw.trim().is_empty() => {
                     let mut parsed = Vec::new();
@@ -489,7 +516,9 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                 quality: quality.map(Into::into).unwrap_or(prefs.download_quality),
                 selected_indices,
                 skip_existing: !force_redownload && (skip_existing || prefs.download_skip_existing),
-                cookies_from_browser: cookies_from_browser.or(prefs.download_cookies_browser),
+                cookies_from_browser: cookies,
+                create_playlist_subfolder,
+                playlist_title: resolved_playlist_title,
             };
 
             let (_cancel_tx, cancel_rx) = watch::channel(false);

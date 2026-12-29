@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use chevelle::core::downloader::{
     ARCHIVE_FILENAME, AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader,
-    ItemDownloadStatus, mark_downloaded_items, parse_probe_json, parse_ytdlp_line,
-    translate_ytdlp_error,
+    ItemDownloadStatus, effective_download_dir, mark_downloaded_items, parse_probe_json,
+    parse_ytdlp_line, sanitize_folder_name, translate_ytdlp_error,
 };
 use chevelle::core::error::ChevelleError;
 use tempfile::TempDir;
@@ -50,6 +50,8 @@ fn test_build_download_args_flac_and_mp3_with_options() {
         selected_indices: Some(vec![3, 1, 3]),
         skip_existing: true,
         cookies_from_browser: None,
+        create_playlist_subfolder: false,
+        playlist_title: None,
     };
     let args = Downloader::build_download_args("https://example.com/pl", &opts_flac);
     assert!(args.windows(2).any(|w| w == ["--audio-format", "flac"]));
@@ -66,6 +68,8 @@ fn test_build_download_args_flac_and_mp3_with_options() {
         selected_indices: None,
         skip_existing: false,
         cookies_from_browser: Some("firefox".to_string()),
+        create_playlist_subfolder: true,
+        playlist_title: None,
     };
     let args2 = Downloader::build_download_args("https://example.com/v", &opts_mp3);
     assert!(args2.windows(2).any(|w| w == ["--audio-format", "mp3"]));
@@ -209,6 +213,8 @@ esac
         selected_indices: Some(vec![2]),
         skip_existing: true,
         cookies_from_browser: None,
+        create_playlist_subfolder: false,
+        playlist_title: None,
     };
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let (tx, mut rx) = mpsc::unbounded_channel::<DownloadProgress>();
@@ -256,6 +262,8 @@ async fn test_download_cancellation_with_fake_ytdlp() {
         selected_indices: None,
         skip_existing: false,
         cookies_from_browser: None,
+        create_playlist_subfolder: false,
+        playlist_title: None,
     };
     let (cancel_tx, cancel_rx) = watch::channel(false);
     let (tx, _rx) = mpsc::unbounded_channel();
@@ -330,6 +338,8 @@ exit 0
         selected_indices: Some(vec![2, 4, 7]),
         skip_existing: true,
         cookies_from_browser: None,
+        create_playlist_subfolder: false,
+        playlist_title: None,
     };
     let (_cancel_tx, cancel_rx) = watch::channel(false);
     let (tx, mut rx) = mpsc::unbounded_channel::<DownloadProgress>();
@@ -345,4 +355,79 @@ exit 0
         }
     }
     assert_eq!(skipped_indices, vec![2, 4, 7]);
+}
+
+#[test]
+fn test_sanitize_folder_name_and_effective_playlist_subfolder() {
+    assert_eq!(
+        sanitize_folder_name("  My Rock / Metal: 2026.. Mix?  "),
+        "My Rock Metal-2026_ Mix"
+    );
+    assert_eq!(sanitize_folder_name("   /.../..  "), "playlist");
+    assert_eq!(sanitize_folder_name(""), "playlist");
+
+    let base = Path::new("/music");
+    // Playlist + subfolder ON -> creates sanitized subfolder
+    assert_eq!(
+        effective_download_dir(base, Some("Synthwave: Night Drive"), true, true),
+        PathBuf::from("/music/Synthwave-Night Drive")
+    );
+    // Playlist + subfolder OFF -> stays in base dir
+    assert_eq!(
+        effective_download_dir(base, Some("Synthwave: Night Drive"), true, false),
+        PathBuf::from("/music")
+    );
+    // Single video + subfolder ON -> stays in base dir (no pointless subfolder)
+    assert_eq!(
+        effective_download_dir(base, Some("Single Track"), false, true),
+        PathBuf::from("/music")
+    );
+}
+
+#[tokio::test]
+async fn test_playlist_download_creates_subfolder_and_archive_inside_it() {
+    let tmp = TempDir::new().unwrap();
+    let base_dest = tmp.path().join("Music");
+    let args_log = tmp.path().join("ytdlp_args.log");
+    let fake_ytdlp = write_fake_script(
+        tmp.path(),
+        "fake-yt-dlp-subfolder",
+        &format!(
+            "#!/bin/sh\necho \"$@\" > \"{}\"\necho '[ExtractAudio] Destination: /tmp/01.mp3'\nexit 0\n",
+            args_log.display()
+        ),
+    );
+
+    let dl = Downloader::with_binary(fake_ytdlp);
+    let opts = DownloadOptions {
+        dest_dir: base_dest.clone(),
+        format: AudioFormat::Mp3,
+        quality: AudioQuality::K320,
+        selected_indices: Some(vec![1]),
+        skip_existing: true,
+        cookies_from_browser: None,
+        create_playlist_subfolder: true,
+        playlist_title: Some("Road Trip / Classics".to_string()),
+    };
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let (tx, _rx) = mpsc::unbounded_channel();
+
+    let summary = dl
+        .download("https://example.com/pl", &opts, cancel_rx, tx)
+        .await
+        .unwrap();
+
+    let expected_dir = base_dest.join("Road Trip Classics");
+    assert_eq!(summary.dest_dir, expected_dir);
+    assert!(expected_dir.is_dir());
+
+    let logged = std::fs::read_to_string(args_log).unwrap();
+    assert!(
+        logged.contains(
+            &expected_dir
+                .join(ARCHIVE_FILENAME)
+                .to_string_lossy()
+                .to_string()
+        )
+    );
 }
