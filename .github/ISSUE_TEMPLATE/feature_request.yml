@@ -1,0 +1,18 @@
+name: Feature request
+description: Suggest an improvement for Chevelle
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or use case
+      description: What workflow or mastering/burning problem would this solve?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe how you expect it to work in the TUI or CLI.
+    validations:
+      required: true

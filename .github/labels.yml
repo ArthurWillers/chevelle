@@ -1,0 +1,21 @@
+- name: bug
+  color: "d73a4a"
+  description: Something is not working as expected
+- name: enhancement
+  color: "a2eeef"
+  description: New feature or improvement to existing behavior
+- name: tui
+  color: "1d76db"
+  description: Ratatui interface, layout, keyboard or mouse interaction
+- name: core
+  color: "5319e7"
+  description: Splitter, converter, burner, or preferences logic
+- name: packaging
+  color: "fbca04"
+  description: Releases, AUR PKGBUILD, or Linux distribution packaging
+- name: documentation
+  color: "0075ca"
+  description: README, AGENTS.md, or usage documentation
+- name: dependencies
+  color: "0366d6"
+  description: Cargo or GitHub Actions dependency updates
