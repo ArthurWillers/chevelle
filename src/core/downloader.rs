@@ -15,13 +15,13 @@ pub const DEFAULT_OUTPUT_TEMPLATE: &str =
 /// Archive filename used when `skip_existing` is enabled.
 pub const ARCHIVE_FILENAME: &str = ".chevelle-downloaded.txt";
 
-/// Target audio format for downloaded tracks.
+/// Target audio format for downloaded tracks (defaults to `mp3` for practical size and universal car/USB playback).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioFormat {
     #[default]
-    Flac,
     Mp3,
+    Flac,
     Opus,
     M4a,
     Wav,
@@ -29,8 +29,8 @@ pub enum AudioFormat {
 
 impl AudioFormat {
     pub const ALL: &'static [AudioFormat] = &[
-        AudioFormat::Flac,
         AudioFormat::Mp3,
+        AudioFormat::Flac,
         AudioFormat::Opus,
         AudioFormat::M4a,
         AudioFormat::Wav,
@@ -56,12 +56,12 @@ impl AudioFormat {
     }
 }
 
-/// Bitrate / quality setting for lossy audio formats.
+/// Bitrate / quality setting for lossy audio formats (defaults to `320k`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum AudioQuality {
-    #[default]
     Best,
+    #[default]
     #[serde(rename = "320k")]
     K320,
     #[serde(rename = "256k")]
@@ -118,6 +118,9 @@ pub struct PlaylistItem {
     pub uploader: Option<String>,
     pub duration_seconds: Option<f64>,
     pub url: Option<String>,
+    /// True if this item's ID was found in `<dest>/.chevelle-downloaded.txt`.
+    #[serde(default)]
+    pub already_downloaded: bool,
 }
 
 /// Metadata returned by `download-probe` before downloading anything.
@@ -342,12 +345,20 @@ impl Downloader {
         tokio::fs::create_dir_all(&opts.dest_dir).await?;
 
         let args = Self::build_download_args(valid_url, opts);
-        let mut child = Command::new(&self.ytdlp_bin)
-            .args(&args)
+        let mut cmd = Command::new(&self.ytdlp_bin);
+        cmd.args(&args)
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true)
-            .spawn()?;
+            .kill_on_drop(true);
+        // Ensure Linux kernel terminates yt-dlp immediately if chevelle exits or is killed.
+        #[cfg(target_os = "linux")]
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+                Ok(())
+            });
+        }
+        let mut child = cmd.spawn()?;
 
         let stdout = child.stdout.take();
         let stderr = child.stderr.take();
@@ -369,12 +380,12 @@ impl Downloader {
                 .unwrap_or(queue_idx)
         };
 
-        let mut current_item = 1usize;
-        let mut total_items = selected_sorted
-            .as_ref()
-            .map(|v| v.len().max(1))
-            .unwrap_or(1);
-        let mut current_title = String::new();
+        let mut parser_state = YtDlpParserState::new(
+            selected_sorted
+                .as_ref()
+                .map(|v| v.len().max(1))
+                .unwrap_or(1),
+        );
         let mut last_error: Option<String> = None;
         let mut downloaded_files: Vec<PathBuf> = Vec::new();
 
@@ -384,15 +395,15 @@ impl Downloader {
                     let _ = child.kill().await;
                     let _ = child.wait().await;
                     let _ = tx.send(DownloadProgress {
-                        item_index: current_item,
-                        playlist_index: map_playlist_idx(current_item),
-                        total_items,
+                        item_index: parser_state.current_item,
+                        playlist_index: map_playlist_idx(parser_state.current_item),
+                        total_items: parser_state.total_items,
                         status: ItemDownloadStatus::Error,
                         item_percent: 0.0,
                         overall_percent: 0.0,
                         speed: None,
                         eta: None,
-                        title: current_title,
+                        title: parser_state.current_title.clone(),
                         message: "Download cancelled by user.".to_string(),
                         completed: false,
                         error: Some("Download cancelled by user.".to_string()),
@@ -407,12 +418,7 @@ impl Downloader {
                             {
                                 downloaded_files.push(dest_path);
                             }
-                            if let Some(mut progress) = parse_ytdlp_line(
-                                &line,
-                                &mut current_item,
-                                &mut total_items,
-                                &mut current_title,
-                            ) {
+                            if let Some(mut progress) = parser_state.parse_line(&line) {
                                 progress.playlist_index = map_playlist_idx(progress.item_index);
                                 if let Some(ref err) = progress.error {
                                     last_error = Some(err.clone());
@@ -429,15 +435,15 @@ impl Downloader {
         let status = child.wait().await?;
         if status.success() {
             let _ = tx.send(DownloadProgress {
-                item_index: total_items,
-                playlist_index: map_playlist_idx(total_items),
-                total_items,
+                item_index: parser_state.total_items,
+                playlist_index: map_playlist_idx(parser_state.total_items),
+                total_items: parser_state.total_items,
                 status: ItemDownloadStatus::Completed,
                 item_percent: 100.0,
                 overall_percent: 100.0,
                 speed: None,
                 eta: None,
-                title: current_title,
+                title: parser_state.current_title,
                 message: "Download completed.".to_string(),
                 completed: true,
                 error: None,
@@ -515,6 +521,7 @@ pub fn parse_probe_json(url: &str, json: &str) -> Result<ProbeResult, ChevelleEr
                     .or_else(|| entry.get("webpage_url"))
                     .and_then(|s| s.as_str())
                     .map(str::to_string),
+                already_downloaded: false,
             });
         }
 
@@ -547,6 +554,7 @@ pub fn parse_probe_json(url: &str, json: &str) -> Result<ProbeResult, ChevelleEr
             .and_then(|s| s.as_str())
             .map(str::to_string)
             .or_else(|| Some(url.to_string())),
+        already_downloaded: false,
     };
 
     Ok(ProbeResult {
@@ -560,162 +568,251 @@ pub fn parse_probe_json(url: &str, json: &str) -> Result<ProbeResult, ChevelleEr
     })
 }
 
-/// Parse a single `yt-dlp --newline` output line into a progress update.
+/// Read previously downloaded item IDs from `<dest_dir>/.chevelle-downloaded.txt`.
+/// Each line in yt-dlp archive format is `<extractor> <id>` (e.g. `youtube dQw4w9WgXcQ`).
+pub fn read_archive_ids(dest_dir: &Path) -> std::collections::HashSet<String> {
+    let mut ids = std::collections::HashSet::new();
+    let archive_path = dest_dir.join(ARCHIVE_FILENAME);
+    let Ok(content) = std::fs::read_to_string(archive_path) else {
+        return ids;
+    };
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((_, id)) = trimmed.split_once(char::is_whitespace) {
+            let clean = id.trim();
+            if !clean.is_empty() {
+                ids.insert(clean.to_string());
+            }
+        }
+    }
+    ids
+}
+
+/// Mark `already_downloaded` on probed playlist items by checking `<dest_dir>/.chevelle-downloaded.txt`.
+pub fn mark_downloaded_items(probe: &mut ProbeResult, dest_dir: &Path) {
+    let archive_ids = read_archive_ids(dest_dir);
+    if archive_ids.is_empty() {
+        return;
+    }
+    for item in &mut probe.items {
+        if !item.id.is_empty() && archive_ids.contains(&item.id) {
+            item.already_downloaded = true;
+        }
+    }
+}
+
+/// Stateful parser for `yt-dlp --newline` lines, properly advancing item indices
+/// even when multiple consecutive items are skipped via `--download-archive` without
+/// emitting `[download] Downloading item X of Y` headers.
+#[derive(Debug, Clone)]
+pub struct YtDlpParserState {
+    pub current_item: usize,
+    pub total_items: usize,
+    pub current_title: String,
+    item_header_active: bool,
+    next_implicit_item: usize,
+}
+
+impl YtDlpParserState {
+    pub fn new(total_items: usize) -> Self {
+        Self {
+            current_item: 1,
+            total_items: total_items.max(1),
+            current_title: String::new(),
+            item_header_active: false,
+            next_implicit_item: 1,
+        }
+    }
+
+    pub fn parse_line(&mut self, line: &str) -> Option<DownloadProgress> {
+        static ITEM_RE: OnceLock<Regex> = OnceLock::new();
+        let item_re = ITEM_RE.get_or_init(|| {
+            Regex::new(r"\[download\]\s+Downloading item\s+(\d+)\s+of\s+(\d+)").unwrap()
+        });
+
+        if let Some(caps) = item_re.captures(line) {
+            self.current_item = caps[1].parse().unwrap_or(self.current_item);
+            self.total_items = caps[2].parse().unwrap_or(self.total_items).max(1);
+            self.item_header_active = true;
+            self.next_implicit_item = (self.current_item + 1).min(self.total_items);
+            let overall =
+                (self.current_item.saturating_sub(1) as f64 / self.total_items as f64) * 100.0;
+            return Some(DownloadProgress {
+                item_index: self.current_item,
+                playlist_index: self.current_item,
+                total_items: self.total_items,
+                status: ItemDownloadStatus::Downloading,
+                item_percent: 0.0,
+                overall_percent: overall,
+                speed: None,
+                eta: None,
+                title: self.current_title.clone(),
+                message: format!(
+                    "Downloading item {}/{}",
+                    self.current_item, self.total_items
+                ),
+                completed: false,
+                error: None,
+            });
+        }
+
+        let lower = line.to_lowercase();
+        if lower.contains("has already been recorded in the archive")
+            || lower.contains("has already been downloaded")
+        {
+            if self.item_header_active {
+                self.item_header_active = false;
+            } else {
+                self.current_item = self.next_implicit_item.min(self.total_items);
+                self.next_implicit_item = (self.current_item + 1).min(self.total_items);
+            }
+            let total = self.total_items.max(1) as f64;
+            let overall = (self.current_item as f64 / total * 100.0).clamp(0.0, 100.0);
+            return Some(DownloadProgress {
+                item_index: self.current_item,
+                playlist_index: self.current_item,
+                total_items: self.total_items,
+                status: ItemDownloadStatus::Skipped,
+                item_percent: 100.0,
+                overall_percent: overall,
+                speed: None,
+                eta: None,
+                title: self.current_title.clone(),
+                message: line.to_string(),
+                completed: false,
+                error: None,
+            });
+        }
+
+        if let Some(dest) = extract_destination_path(line) {
+            let is_extract_done = line.starts_with("[ExtractAudio] Destination: ");
+            if let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) {
+                self.current_title = stem.to_string();
+            }
+            let total = self.total_items.max(1) as f64;
+            let (status, item_percent, overall) = if is_extract_done {
+                self.item_header_active = false;
+                (
+                    ItemDownloadStatus::Completed,
+                    100.0,
+                    (self.current_item as f64 / total * 100.0).clamp(0.0, 100.0),
+                )
+            } else {
+                (
+                    ItemDownloadStatus::Downloading,
+                    0.0,
+                    (self.current_item.saturating_sub(1) as f64 / total) * 100.0,
+                )
+            };
+            return Some(DownloadProgress {
+                item_index: self.current_item,
+                playlist_index: self.current_item,
+                total_items: self.total_items,
+                status,
+                item_percent,
+                overall_percent: overall,
+                speed: None,
+                eta: None,
+                title: self.current_title.clone(),
+                message: line.to_string(),
+                completed: false,
+                error: None,
+            });
+        }
+
+        static PCT_RE: OnceLock<Regex> = OnceLock::new();
+        let pct_re = PCT_RE.get_or_init(|| {
+            Regex::new(
+                r"\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+(?:~\s*)?\S+)?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?",
+            )
+            .unwrap()
+        });
+
+        if let Some(caps) = pct_re.captures(line) {
+            let pct = caps[1].parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0);
+            let speed = caps.get(2).map(|m| m.as_str().to_string());
+            let eta = caps.get(3).map(|m| m.as_str().to_string());
+            let total = self.total_items.max(1) as f64;
+            let overall =
+                ((self.current_item.saturating_sub(1) as f64) + (pct / 100.0)) / total * 100.0;
+            let status = if pct >= 100.0 {
+                ItemDownloadStatus::Completed
+            } else {
+                ItemDownloadStatus::Downloading
+            };
+
+            return Some(DownloadProgress {
+                item_index: self.current_item,
+                playlist_index: self.current_item,
+                total_items: self.total_items,
+                status,
+                item_percent: pct,
+                overall_percent: overall.clamp(0.0, 100.0),
+                speed: speed.clone(),
+                eta: eta.clone(),
+                title: self.current_title.clone(),
+                message: format!(
+                    "[{}/{}] {:.1}%{}{}",
+                    self.current_item,
+                    self.total_items,
+                    pct,
+                    speed
+                        .as_deref()
+                        .map(|s| format!(" @ {s}"))
+                        .unwrap_or_default(),
+                    eta.as_deref()
+                        .map(|e| format!(" ETA {e}"))
+                        .unwrap_or_default(),
+                ),
+                completed: false,
+                error: None,
+            });
+        }
+
+        if line.starts_with("ERROR:") || lower.contains("error:") {
+            let friendly = translate_ytdlp_error(line);
+            return Some(DownloadProgress {
+                item_index: self.current_item,
+                playlist_index: self.current_item,
+                total_items: self.total_items,
+                status: ItemDownloadStatus::Error,
+                item_percent: 0.0,
+                overall_percent: 0.0,
+                speed: None,
+                eta: None,
+                title: self.current_title.clone(),
+                message: friendly.clone(),
+                completed: false,
+                error: Some(friendly),
+            });
+        }
+
+        None
+    }
+}
+
+/// Parse a single `yt-dlp --newline` output line into a progress update (convenience wrapper).
 pub fn parse_ytdlp_line(
     line: &str,
     current_item: &mut usize,
     total_items: &mut usize,
     current_title: &mut String,
 ) -> Option<DownloadProgress> {
-    static ITEM_RE: OnceLock<Regex> = OnceLock::new();
-    let item_re = ITEM_RE.get_or_init(|| {
-        Regex::new(r"\[download\]\s+Downloading item\s+(\d+)\s+of\s+(\d+)").unwrap()
-    });
-
-    if let Some(caps) = item_re.captures(line) {
-        *current_item = caps[1].parse().unwrap_or(*current_item);
-        *total_items = caps[2].parse().unwrap_or(*total_items).max(1);
-        let overall = ((*current_item).saturating_sub(1) as f64 / *total_items as f64) * 100.0;
-        return Some(DownloadProgress {
-            item_index: *current_item,
-            playlist_index: *current_item,
-            total_items: *total_items,
-            status: ItemDownloadStatus::Downloading,
-            item_percent: 0.0,
-            overall_percent: overall,
-            speed: None,
-            eta: None,
-            title: current_title.clone(),
-            message: format!("Downloading item {}/{}", *current_item, *total_items),
-            completed: false,
-            error: None,
-        });
-    }
-
-    let lower = line.to_lowercase();
-    if lower.contains("has already been recorded in the archive")
-        || lower.contains("has already been downloaded")
-    {
-        let total = (*total_items).max(1) as f64;
-        let overall = (*current_item as f64 / total * 100.0).clamp(0.0, 100.0);
-        return Some(DownloadProgress {
-            item_index: *current_item,
-            playlist_index: *current_item,
-            total_items: *total_items,
-            status: ItemDownloadStatus::Skipped,
-            item_percent: 100.0,
-            overall_percent: overall,
-            speed: None,
-            eta: None,
-            title: current_title.clone(),
-            message: line.to_string(),
-            completed: false,
-            error: None,
-        });
-    }
-
-    if let Some(dest) = extract_destination_path(line) {
-        let is_extract_done = line.starts_with("[ExtractAudio] Destination: ");
-        if let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) {
-            *current_title = stem.to_string();
-        }
-        let total = (*total_items).max(1) as f64;
-        let (status, item_percent, overall) = if is_extract_done {
-            (
-                ItemDownloadStatus::Completed,
-                100.0,
-                (*current_item as f64 / total * 100.0).clamp(0.0, 100.0),
-            )
-        } else {
-            (
-                ItemDownloadStatus::Downloading,
-                0.0,
-                ((*current_item).saturating_sub(1) as f64 / total) * 100.0,
-            )
-        };
-        return Some(DownloadProgress {
-            item_index: *current_item,
-            playlist_index: *current_item,
-            total_items: *total_items,
-            status,
-            item_percent,
-            overall_percent: overall,
-            speed: None,
-            eta: None,
-            title: current_title.clone(),
-            message: line.to_string(),
-            completed: false,
-            error: None,
-        });
-    }
-
-    static PCT_RE: OnceLock<Regex> = OnceLock::new();
-    let pct_re = PCT_RE.get_or_init(|| {
-        Regex::new(
-            r"\[download\]\s+(\d+(?:\.\d+)?)%(?:\s+of\s+(?:~\s*)?\S+)?(?:\s+at\s+(\S+))?(?:\s+ETA\s+(\S+))?",
-        )
-        .unwrap()
-    });
-
-    if let Some(caps) = pct_re.captures(line) {
-        let pct = caps[1].parse::<f64>().unwrap_or(0.0).clamp(0.0, 100.0);
-        let speed = caps.get(2).map(|m| m.as_str().to_string());
-        let eta = caps.get(3).map(|m| m.as_str().to_string());
-        let total = (*total_items).max(1) as f64;
-        let overall = (((*current_item).saturating_sub(1) as f64) + (pct / 100.0)) / total * 100.0;
-        let status = if pct >= 100.0 {
-            ItemDownloadStatus::Completed
-        } else {
-            ItemDownloadStatus::Downloading
-        };
-
-        return Some(DownloadProgress {
-            item_index: *current_item,
-            playlist_index: *current_item,
-            total_items: *total_items,
-            status,
-            item_percent: pct,
-            overall_percent: overall.clamp(0.0, 100.0),
-            speed: speed.clone(),
-            eta: eta.clone(),
-            title: current_title.clone(),
-            message: format!(
-                "[{}/{}] {:.1}%{}{}",
-                *current_item,
-                *total_items,
-                pct,
-                speed
-                    .as_deref()
-                    .map(|s| format!(" @ {s}"))
-                    .unwrap_or_default(),
-                eta.as_deref()
-                    .map(|e| format!(" ETA {e}"))
-                    .unwrap_or_default(),
-            ),
-            completed: false,
-            error: None,
-        });
-    }
-
-    if line.starts_with("ERROR:") || lower.contains("error:") {
-        let friendly = translate_ytdlp_error(line);
-        return Some(DownloadProgress {
-            item_index: *current_item,
-            playlist_index: *current_item,
-            total_items: *total_items,
-            status: ItemDownloadStatus::Error,
-            item_percent: 0.0,
-            overall_percent: 0.0,
-            speed: None,
-            eta: None,
-            title: current_title.clone(),
-            message: friendly.clone(),
-            completed: false,
-            error: Some(friendly),
-        });
-    }
-
-    None
+    let mut st = YtDlpParserState {
+        current_item: *current_item,
+        total_items: (*total_items).max(1),
+        current_title: current_title.clone(),
+        item_header_active: true,
+        next_implicit_item: *current_item,
+    };
+    let out = st.parse_line(line);
+    *current_item = st.current_item;
+    *total_items = st.total_items;
+    *current_title = st.current_title;
+    out
 }
 
 /// Extract destination file path from `[download] Destination: ...` or `[ExtractAudio] Destination: ...`.

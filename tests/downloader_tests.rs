@@ -6,8 +6,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chevelle::core::downloader::{
-    AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader, ItemDownloadStatus,
-    parse_probe_json, parse_ytdlp_line, translate_ytdlp_error,
+    ARCHIVE_FILENAME, AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader,
+    ItemDownloadStatus, mark_downloaded_items, parse_probe_json, parse_ytdlp_line,
+    translate_ytdlp_error,
 };
 use chevelle::core::error::ChevelleError;
 use tempfile::TempDir;
@@ -272,4 +273,76 @@ async fn test_download_cancellation_with_fake_ytdlp() {
         .expect("cancel must finish promptly")
         .unwrap();
     assert!(matches!(res, Err(ChevelleError::Cancelled)));
+}
+
+#[test]
+fn test_default_audio_format_is_mp3_320k() {
+    assert_eq!(AudioFormat::default(), AudioFormat::Mp3);
+    assert_eq!(AudioQuality::default(), AudioQuality::K320);
+}
+
+#[test]
+fn test_probe_marks_already_downloaded_from_archive() {
+    let tmp = TempDir::new().unwrap();
+    std::fs::write(
+        tmp.path().join(ARCHIVE_FILENAME),
+        "youtube a1\nyoutube a3\n",
+    )
+    .unwrap();
+
+    let playlist_json = r#"{
+      "title": "Archive Test",
+      "entries": [
+        {"id": "a1", "title": "Track 1", "duration": 100.0},
+        {"id": "a2", "title": "Track 2", "duration": 110.0},
+        {"id": "a3", "title": "Track 3", "duration": 120.0}
+      ]
+    }"#;
+    let mut probe = parse_probe_json("https://example.com/pl", playlist_json).unwrap();
+    mark_downloaded_items(&mut probe, tmp.path());
+
+    assert!(probe.items[0].already_downloaded);
+    assert!(!probe.items[1].already_downloaded);
+    assert!(probe.items[2].already_downloaded);
+}
+
+#[tokio::test]
+async fn test_multiple_archived_tracks_emit_skipped_for_each_item() {
+    let tmp = TempDir::new().unwrap();
+    let dest = tmp.path().join("downloads");
+    // Simulate real yt-dlp archive output: no "Downloading item X of Y" headers for archived tracks
+    let fake_ytdlp = write_fake_script(
+        tmp.path(),
+        "fake-yt-dlp-archive",
+        r#"#!/bin/sh
+echo "[download] id_one: has already been recorded in the archive"
+echo "[download] id_two: has already been recorded in the archive"
+echo "[download] id_three: has already been recorded in the archive"
+exit 0
+"#,
+    );
+
+    let dl = Downloader::with_binary(fake_ytdlp);
+    let opts = DownloadOptions {
+        dest_dir: dest,
+        format: AudioFormat::Mp3,
+        quality: AudioQuality::K320,
+        selected_indices: Some(vec![2, 4, 7]),
+        skip_existing: true,
+        cookies_from_browser: None,
+    };
+    let (_cancel_tx, cancel_rx) = watch::channel(false);
+    let (tx, mut rx) = mpsc::unbounded_channel::<DownloadProgress>();
+
+    dl.download("https://example.com/pl", &opts, cancel_rx, tx)
+        .await
+        .unwrap();
+
+    let mut skipped_indices = Vec::new();
+    while let Ok(ev) = rx.try_recv() {
+        if ev.status == ItemDownloadStatus::Skipped {
+            skipped_indices.push(ev.playlist_index);
+        }
+    }
+    assert_eq!(skipped_indices, vec![2, 4, 7]);
 }

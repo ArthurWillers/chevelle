@@ -223,6 +223,9 @@ pub enum Command {
     DownloadProbe {
         /// Audio or playlist URL (http/https).
         url: String,
+        /// Optional destination folder to check `.chevelle-downloaded.txt` for already-downloaded items.
+        #[arg(long)]
+        dest: Option<PathBuf>,
         /// Optional browser name for --cookies-from-browser (overrides saved preference).
         #[arg(long = "cookies-from-browser")]
         cookies_from_browser: Option<String>,
@@ -249,6 +252,9 @@ pub enum Command {
         /// Skip items already present in the download archive.
         #[arg(long = "skip-existing")]
         skip_existing: bool,
+        /// Ignore `.chevelle-downloaded.txt` archive and re-download selected items anyway.
+        #[arg(long = "force-redownload")]
+        force_redownload: bool,
         /// Optional browser name for --cookies-from-browser.
         #[arg(long = "cookies-from-browser")]
         cookies_from_browser: Option<String>,

@@ -7,7 +7,7 @@ use crate::cli::Command;
 use crate::core::burner::{BurnOptions, Burner, DriveInfo, disc_wav_paths};
 use crate::core::converter::Converter;
 use crate::core::downloader::{
-    DownloadOptions, DownloadProgress, Downloader, resolve_download_dir,
+    DownloadOptions, DownloadProgress, Downloader, mark_downloaded_items, resolve_download_dir,
 };
 use crate::core::error::ChevelleError;
 use crate::core::metadata::canonical::AlbumTagPlan;
@@ -401,12 +401,19 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
 
         Command::DownloadProbe {
             url,
+            dest,
             cookies_from_browser,
             json,
         } => {
             let dl = Downloader::new()?;
             let cookies = cookies_from_browser.or(prefs.download_cookies_browser);
-            let result = dl.probe(&url, cookies.as_deref()).await?;
+            let mut result = dl.probe(&url, cookies.as_deref()).await?;
+            let dest_dir = resolve_download_dir(
+                dest.as_deref(),
+                prefs.download_dir.as_deref(),
+                prefs.source_path.as_deref(),
+            );
+            mark_downloaded_items(&mut result, &dest_dir);
             if json {
                 print_json(&result)?;
             } else {
@@ -425,7 +432,12 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                         .duration_seconds
                         .map(format_mm_ss)
                         .unwrap_or_else(|| "--:--".to_string());
-                    println!("  {:2}. {} ({})", item.index, item.title, dur);
+                    let badge = if item.already_downloaded {
+                        " [already downloaded]"
+                    } else {
+                        ""
+                    };
+                    println!("  {:2}. {} ({}){badge}", item.index, item.title, dur);
                 }
             }
             Ok(())
@@ -438,6 +450,7 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
             quality,
             items,
             skip_existing,
+            force_redownload,
             cookies_from_browser,
             progress_json,
             json,
@@ -474,7 +487,7 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                 format: format.map(Into::into).unwrap_or(prefs.download_format),
                 quality: quality.map(Into::into).unwrap_or(prefs.download_quality),
                 selected_indices,
-                skip_existing: skip_existing || prefs.download_skip_existing,
+                skip_existing: !force_redownload && (skip_existing || prefs.download_skip_existing),
                 cookies_from_browser: cookies_from_browser.or(prefs.download_cookies_browser),
             };
 
