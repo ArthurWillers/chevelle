@@ -439,6 +439,7 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
             items,
             skip_existing,
             cookies_from_browser,
+            progress_json,
             json,
         } => {
             let dl = Downloader::new()?;
@@ -481,7 +482,25 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
             let (tx, mut rx) = mpsc::unbounded_channel::<DownloadProgress>();
             let printer = tokio::spawn(async move {
                 while let Some(p) = rx.recv().await {
-                    if !json && !p.message.is_empty() {
+                    if progress_json {
+                        if let Ok(line) = serde_json::to_string(&serde_json::json!({
+                            "type": "progress",
+                            "item_index": p.item_index,
+                            "playlist_index": p.playlist_index,
+                            "total_items": p.total_items,
+                            "status": p.status,
+                            "item_percent": p.item_percent,
+                            "overall_percent": p.overall_percent,
+                            "speed": p.speed,
+                            "eta": p.eta,
+                            "title": p.title,
+                            "message": p.message,
+                            "completed": p.completed,
+                            "error": p.error,
+                        })) {
+                            println!("{line}");
+                        }
+                    } else if !json && !p.message.is_empty() {
                         eprintln!("{}", p.message);
                     }
                 }
@@ -490,7 +509,17 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
             let summary = dl.download(&url, &opts, cancel_rx, tx).await?;
             let _ = printer.await;
 
-            if json {
+            if progress_json {
+                let line = serde_json::to_string(&serde_json::json!({
+                    "type": "summary",
+                    "url": summary.url,
+                    "dest_dir": summary.dest_dir,
+                    "format": summary.format,
+                    "downloaded_files": summary.downloaded_files,
+                }))
+                .map_err(|e| ChevelleError::InvalidArgument(e.to_string()))?;
+                println!("{line}");
+            } else if json {
                 print_json(&summary)?;
             } else {
                 println!(

@@ -252,6 +252,9 @@ pub enum Command {
         /// Optional browser name for --cookies-from-browser.
         #[arg(long = "cookies-from-browser")]
         cookies_from_browser: Option<String>,
+        /// Emit streaming NDJSON progress events per item plus final summary.
+        #[arg(long = "progress-json")]
+        progress_json: bool,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,

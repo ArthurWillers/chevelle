@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use chevelle::core::downloader::{
-    AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader, parse_probe_json,
-    parse_ytdlp_line, translate_ytdlp_error,
+    AudioFormat, AudioQuality, DownloadOptions, DownloadProgress, Downloader, ItemDownloadStatus,
+    parse_probe_json, parse_ytdlp_line, translate_ytdlp_error,
 };
 use chevelle::core::error::ChevelleError;
 use tempfile::TempDir;
@@ -142,8 +142,29 @@ fn test_parse_ytdlp_progress_and_errors() {
     .unwrap();
     assert!((p3.item_percent - 50.0).abs() < 0.1);
     assert!((p3.overall_percent - 37.5).abs() < 0.1);
+    assert_eq!(p3.status, ItemDownloadStatus::Downloading);
     assert_eq!(p3.speed.as_deref(), Some("2.10MiB/s"));
     assert_eq!(p3.eta.as_deref(), Some("00:01"));
+
+    let p_skip = parse_ytdlp_line(
+        "[download] 12345: has already been recorded in the archive",
+        &mut item,
+        &mut total,
+        &mut title,
+    )
+    .unwrap();
+    assert_eq!(p_skip.status, ItemDownloadStatus::Skipped);
+    assert_eq!(p_skip.item_percent, 100.0);
+
+    let p_done = parse_ytdlp_line(
+        "[ExtractAudio] Destination: /tmp/02 - Neon City.flac",
+        &mut item,
+        &mut total,
+        &mut title,
+    )
+    .unwrap();
+    assert_eq!(p_done.status, ItemDownloadStatus::Completed);
+    assert_eq!(p_done.item_percent, 100.0);
 
     assert!(translate_ytdlp_error("ERROR: Private video. Sign in").contains("private"));
     assert!(translate_ytdlp_error("ERROR: Video unavailable").contains("unavailable"));
@@ -184,7 +205,7 @@ esac
         dest_dir: dest.clone(),
         format: AudioFormat::Flac,
         quality: AudioQuality::Best,
-        selected_indices: Some(vec![1]),
+        selected_indices: Some(vec![2]),
         skip_existing: true,
         cookies_from_browser: None,
     };
@@ -204,11 +225,16 @@ esac
     );
 
     let mut saw_completed = false;
+    let mut saw_mapped_playlist_idx = false;
     while let Ok(ev) = rx.try_recv() {
+        if ev.playlist_index == 2 && ev.status == ItemDownloadStatus::Downloading {
+            saw_mapped_playlist_idx = true;
+        }
         if ev.completed {
             saw_completed = true;
         }
     }
+    assert!(saw_mapped_playlist_idx);
     assert!(saw_completed);
 }
 

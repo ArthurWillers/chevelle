@@ -146,11 +146,27 @@ pub struct DownloadOptions {
     pub cookies_from_browser: Option<String>,
 }
 
+/// Per-track download lifecycle state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ItemDownloadStatus {
+    #[default]
+    Queued,
+    Downloading,
+    Completed,
+    Skipped,
+    Error,
+}
+
 /// Real-time progress update parsed from `yt-dlp` stdout/stderr.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DownloadProgress {
+    /// 1-based position within the current download queue.
     pub item_index: usize,
+    /// 1-based index in the original probed playlist (equals `item_index` when downloading all).
+    pub playlist_index: usize,
     pub total_items: usize,
+    pub status: ItemDownloadStatus,
     pub item_percent: f64,
     pub overall_percent: f64,
     pub speed: Option<String>,
@@ -340,9 +356,21 @@ impl Downloader {
         spawn_line_reader(stdout, line_tx.clone());
         spawn_line_reader(stderr, line_tx);
 
+        let selected_sorted: Option<Vec<usize>> = opts.selected_indices.as_ref().map(|v| {
+            let mut s = v.clone();
+            s.sort_unstable();
+            s.dedup();
+            s
+        });
+        let map_playlist_idx = |queue_idx: usize| -> usize {
+            selected_sorted
+                .as_ref()
+                .and_then(|v| v.get(queue_idx.saturating_sub(1)).copied())
+                .unwrap_or(queue_idx)
+        };
+
         let mut current_item = 1usize;
-        let mut total_items = opts
-            .selected_indices
+        let mut total_items = selected_sorted
             .as_ref()
             .map(|v| v.len().max(1))
             .unwrap_or(1);
@@ -357,7 +385,9 @@ impl Downloader {
                     let _ = child.wait().await;
                     let _ = tx.send(DownloadProgress {
                         item_index: current_item,
+                        playlist_index: map_playlist_idx(current_item),
                         total_items,
+                        status: ItemDownloadStatus::Error,
                         item_percent: 0.0,
                         overall_percent: 0.0,
                         speed: None,
@@ -377,12 +407,13 @@ impl Downloader {
                             {
                                 downloaded_files.push(dest_path);
                             }
-                            if let Some(progress) = parse_ytdlp_line(
+                            if let Some(mut progress) = parse_ytdlp_line(
                                 &line,
                                 &mut current_item,
                                 &mut total_items,
                                 &mut current_title,
                             ) {
+                                progress.playlist_index = map_playlist_idx(progress.item_index);
                                 if let Some(ref err) = progress.error {
                                     last_error = Some(err.clone());
                                 }
@@ -399,7 +430,9 @@ impl Downloader {
         if status.success() {
             let _ = tx.send(DownloadProgress {
                 item_index: total_items,
+                playlist_index: map_playlist_idx(total_items),
                 total_items,
+                status: ItemDownloadStatus::Completed,
                 item_percent: 100.0,
                 overall_percent: 100.0,
                 speed: None,
@@ -545,7 +578,9 @@ pub fn parse_ytdlp_line(
         let overall = ((*current_item).saturating_sub(1) as f64 / *total_items as f64) * 100.0;
         return Some(DownloadProgress {
             item_index: *current_item,
+            playlist_index: *current_item,
             total_items: *total_items,
+            status: ItemDownloadStatus::Downloading,
             item_percent: 0.0,
             overall_percent: overall,
             speed: None,
@@ -557,16 +592,53 @@ pub fn parse_ytdlp_line(
         });
     }
 
+    let lower = line.to_lowercase();
+    if lower.contains("has already been recorded in the archive")
+        || lower.contains("has already been downloaded")
+    {
+        let total = (*total_items).max(1) as f64;
+        let overall = (*current_item as f64 / total * 100.0).clamp(0.0, 100.0);
+        return Some(DownloadProgress {
+            item_index: *current_item,
+            playlist_index: *current_item,
+            total_items: *total_items,
+            status: ItemDownloadStatus::Skipped,
+            item_percent: 100.0,
+            overall_percent: overall,
+            speed: None,
+            eta: None,
+            title: current_title.clone(),
+            message: line.to_string(),
+            completed: false,
+            error: None,
+        });
+    }
+
     if let Some(dest) = extract_destination_path(line) {
+        let is_extract_done = line.starts_with("[ExtractAudio] Destination: ");
         if let Some(stem) = dest.file_stem().and_then(|s| s.to_str()) {
             *current_title = stem.to_string();
         }
-        let overall =
-            ((*current_item).saturating_sub(1) as f64 / (*total_items).max(1) as f64) * 100.0;
+        let total = (*total_items).max(1) as f64;
+        let (status, item_percent, overall) = if is_extract_done {
+            (
+                ItemDownloadStatus::Completed,
+                100.0,
+                (*current_item as f64 / total * 100.0).clamp(0.0, 100.0),
+            )
+        } else {
+            (
+                ItemDownloadStatus::Downloading,
+                0.0,
+                ((*current_item).saturating_sub(1) as f64 / total) * 100.0,
+            )
+        };
         return Some(DownloadProgress {
             item_index: *current_item,
+            playlist_index: *current_item,
             total_items: *total_items,
-            item_percent: 0.0,
+            status,
+            item_percent,
             overall_percent: overall,
             speed: None,
             eta: None,
@@ -591,10 +663,17 @@ pub fn parse_ytdlp_line(
         let eta = caps.get(3).map(|m| m.as_str().to_string());
         let total = (*total_items).max(1) as f64;
         let overall = (((*current_item).saturating_sub(1) as f64) + (pct / 100.0)) / total * 100.0;
+        let status = if pct >= 100.0 {
+            ItemDownloadStatus::Completed
+        } else {
+            ItemDownloadStatus::Downloading
+        };
 
         return Some(DownloadProgress {
             item_index: *current_item,
+            playlist_index: *current_item,
             total_items: *total_items,
+            status,
             item_percent: pct,
             overall_percent: overall.clamp(0.0, 100.0),
             speed: speed.clone(),
@@ -618,11 +697,13 @@ pub fn parse_ytdlp_line(
         });
     }
 
-    if line.starts_with("ERROR:") || line.to_lowercase().contains("error:") {
+    if line.starts_with("ERROR:") || lower.contains("error:") {
         let friendly = translate_ytdlp_error(line);
         return Some(DownloadProgress {
             item_index: *current_item,
+            playlist_index: *current_item,
             total_items: *total_items,
+            status: ItemDownloadStatus::Error,
             item_percent: 0.0,
             overall_percent: 0.0,
             speed: None,
