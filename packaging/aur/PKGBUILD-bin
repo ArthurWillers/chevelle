@@ -1,0 +1,19 @@
+# Maintainer: Arthur Willers <https://github.com/ArthurWillers>
+pkgname=chevelle-bin
+pkgver=0.2.0
+pkgrel=1
+pkgdesc="Linux TUI for mastering and burning Audio CDs with ffmpeg and wodim (prebuilt binary)"
+arch=('x86_64')
+url="https://github.com/ArthurWillers/chevelle"
+license=('GPL-3.0-only')
+depends=('ffmpeg' 'cdrkit')
+provides=('chevelle')
+conflicts=('chevelle')
+source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/chevelle-linux-x86_64.tar.gz")
+sha256sums=('SKIP')
+
+package() {
+  install -Dm0755 "chevelle" "${pkgdir}/usr/bin/chevelle"
+  install -Dm0644 "LICENSE" "${pkgdir}/usr/share/licenses/${pkgname}/LICENSE"
+  install -Dm0644 "README.md" "${pkgdir}/usr/share/doc/${pkgname}/README.md"
+}

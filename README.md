@@ -2,42 +2,114 @@
 
 > **The Muscle Car of CD Burning.**
 
-A high-performance TUI (Terminal User Interface) for mastering and burning Audio CDs on Linux. **Chevelle** abstracts the complexity of `ffmpeg` and `wodim` into a modern, robust, and navigable visual dashboard.
+A fast, single-binary Linux TUI (Terminal User Interface) for mastering and burning Audio CDs. **Chevelle** orchestrates `ffmpeg` and `wodim` with a keyboard-first, mouse-friendly `ratatui` interface.
 
-## What It Does
+> **Legacy Python version:** The original Python/Textual implementation remains preserved on the `master` branch / previous release tag.
 
-* **Modern Visual Dashboard:** Rich terminal interface built with [Textual](https://textual.textualize.io/), featuring full mouse support.
-* **Smart Mastering:** Automatically calculates track durations and splits large collections across multiple discs (CD 1, CD 2...) respecting the 80-minute limit.
-* **Gapless Mode:** Defaults to *Disk-At-Once* (DAO) to ensure continuous audio playback without artificial 2-second gaps.
-* **Linux Native:** Optimized for direct operation with local optical drives (`/dev/sr0`).
+## Features
 
-## Installation & Usage
+- **Single Binary:** Written in Rust (`ratatui` + `tokio`), no virtualenvs or Python dependencies.
+- **Smart Mastering:** Reads durations and audio tags (MP3, WAV, FLAC, OGG, M4A) and splits collections across 79.5-minute Audio CDs using **Sequential** or **Fill Gaps** mode.
+- **Gapless DAO Burning:** Always burns in *Disk-At-Once* (`-dao -pad -audio`) mode with optional **CD-Text** (album and track titles from audio tags).
+- **Audio Normalization:** Optional `ffmpeg` `loudnorm` filter during conversion to 44.1 kHz 16-bit stereo WAV.
+- **Safe Dry-Run Plan:** Always displays the full disc/track plan with total times and requires explicit confirmation (`[Y]`) before writing to media.
+- **Multi-Disc Resume:** Tracks burned/failed discs so large collections can resume from the failed disc instead of starting over.
+- **Optical Drive Detection:** Automatically detects available `/dev/sr*` drives instead of hardcoding `/dev/sr0`.
+- **CD-RW Erase & Optional Verification:** Fast-blank CD-RW discs with progress, plus optional post-burn TOC verification (disabled by default).
+- **XDG Preferences:** Saves settings to `$XDG_CONFIG_HOME/chevelle/config.toml` and automatically migrates legacy `~/.config/chevelle.json` once.
 
-### 1. System Requirements
+## Requirements
 
-Chevelle relies on system tools for audio processing and burning. On Debian/Ubuntu-based distributions, you can install them via:
+Chevelle requires `ffmpeg` and `wodim` on Linux:
+
 ```bash
-sudo apt update
-sudo apt install ffmpeg wodim
+# Debian / Ubuntu
+sudo apt update && sudo apt install ffmpeg wodim
+
+# Arch Linux
+sudo pacman -S ffmpeg cdrkit
+
+# Fedora
+sudo dnf install ffmpeg wodim
 ```
 
-### 2. Python Environment
+> Make sure your user has permission to access optical drives (typically the `cdrom` or `optical` group).
 
-It is highly recommended to run the app inside a Python virtual environment to avoid conflicts:
+## Installation
+
+### One-command install (Linux x86_64 release binary)
+
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate
-pip install -r requirements.txt
+curl -fsSL https://github.com/ArthurWillers/chevelle/releases/latest/download/chevelle-linux-x86_64.tar.gz | tar -xz -C ~/.local/bin chevelle
 ```
 
-### 3. Running the App
+### Build from source (Cargo)
 
-With the virtual environment active, navigate to the `src` directory and execute the module:
 ```bash
-cd src
-python -m chevelle
+cargo install --git https://github.com/ArthurWillers/chevelle --branch rust
+```
+
+### Arch Linux (AUR — templates ready in `packaging/aur/`)
+
+`packaging/aur/PKGBUILD` (source) and `packaging/aur/PKGBUILD-bin` (prebuilt) are included in the repository.
+
+## Usage
+
+Launch the TUI:
+
+```bash
+chevelle
+```
+
+With optional CLI flags:
+
+```bash
+chevelle [DIR] [--device /dev/sr0] [--speed 8] [--normalize] [--verify] [--no-cd-text]
+chevelle --help
+```
+
+### Keybindings
+
+| Key | Action |
+| --- | --- |
+| `↑/↓` or `j/k` | Navigate directory browser or scroll disc preview |
+| `Enter` / `→` | Enter folder |
+| `Backspace` / `←` | Parent folder |
+| `Tab` | Switch focus between Browser and Disc Preview |
+| `S` | Set selected folder as **Source** |
+| `D` | Set selected folder as **Destination** |
+| `N` | Create a new folder |
+| `M` | Toggle split mode (`Sequential` / `Fill Gaps`) |
+| `C` | Convert tracks to 44.1 kHz 16-bit WAV |
+| `B` | Select disc / collection to burn (opens Dry-Run Plan first) |
+| `E` | Fast-erase a CD-RW |
+| `F` | Open Settings (drive selector, speed, eject, normalize, CD-Text, verify) |
+| `R` | Refresh browser and re-detect drives |
+| `Q` | Quit |
+
+Mouse click and scroll are supported on the directory browser, disc preview, and action bar.
+
+## Recording a TUI Screenshot / GIF
+
+If you want to generate a terminal demo GIF locally using [VHS](https://github.com/charmbracelet/vhs):
+
+```bash
+vhs <<'EOF'
+Output chevelle-demo.gif
+Set FontSize 14
+Set Width 1200
+Set Height 720
+Type "chevelle ~/Music"
+Enter
+Sleep 2s
+Type "f"
+Sleep 1.5s
+Escape
+Sleep 1s
+Type "q"
+EOF
 ```
 
 ## License
-This project is licensed under the GPL-3.0 License - see the [LICENSE](LICENSE)  file for details.
 
+Licensed under the GPL-3.0 License — see [LICENSE](LICENSE) for details.
