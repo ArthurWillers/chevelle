@@ -107,6 +107,16 @@ QString Backend::primaryDrive() const {
     return m_drives.first().toMap().value(QStringLiteral("device")).toString();
 }
 
+bool Backend::allDiscsExpanded() const {
+    if (m_discs.isEmpty())
+        return false;
+    for (const QVariant &v : m_discs) {
+        if (!v.toMap().value(QStringLiteral("expanded")).toBool())
+            return false;
+    }
+    return true;
+}
+
 int Backend::downloadSelectedCount() const {
     int count = 0;
     for (const QVariant &v : m_downloadItems) {
@@ -171,6 +181,7 @@ void Backend::openFolder(const QString &path) {
     m_folderPath = cleaned;
     m_identifyDecision.clear();
     m_identifyReason.clear();
+    m_identifyWarnings.clear();
     m_candidates.clear();
     m_tagPreview.clear();
     m_unmatchedFiles.clear();
@@ -238,15 +249,20 @@ void Backend::planDiscs() {
                         disc[QStringLiteral("overflow")] = d.value(QStringLiteral("overflow")).toBool();
                         disc[QStringLiteral("nearLimit")] = d.value(QStringLiteral("near_limit")).toBool();
                         QVariantList tracks;
+                        int trackIdx = 0;
                         for (const QJsonValue &tv : d.value(QStringLiteral("tracks")).toArray()) {
+                            ++trackIdx;
                             const QJsonObject to = tv.toObject();
                             QVariantMap tm;
+                            tm[QStringLiteral("num")] = trackIdx;
                             tm[QStringLiteral("title")] = to.value(QStringLiteral("display_title")).toString();
+                            tm[QStringLiteral("artist")] = to.value(QStringLiteral("artist")).toString();
                             tm[QStringLiteral("duration")] = to.value(QStringLiteral("duration_formatted")).toString();
                             tracks.append(tm);
                         }
                         disc[QStringLiteral("tracks")] = tracks;
                         disc[QStringLiteral("trackCount")] = tracks.size();
+                        disc[QStringLiteral("expanded")] = true;
                         list.append(disc);
                     }
                     m_discs = list;
@@ -386,10 +402,16 @@ void Backend::handleIdentifyResult(const QJsonDocument &doc, const QString &err)
     }
 
     const QJsonArray warnings = root.value(QStringLiteral("warnings")).toArray();
+    m_identifyWarnings.clear();
+    for (const QJsonValue &w : warnings) {
+        const QString s = w.toString().trimmed();
+        if (!s.isEmpty())
+            m_identifyWarnings.append(s);
+    }
     if (!m_identifyReason.isEmpty()) {
         m_statusMessage = m_identifyReason;
-    } else if (!warnings.isEmpty()) {
-        m_statusMessage = warnings.first().toString();
+    } else if (!m_identifyWarnings.isEmpty()) {
+        m_statusMessage = m_identifyWarnings.first();
     } else {
         m_statusMessage = QStringLiteral("Identification finished (%1).").arg(m_identifyDecision);
     }
@@ -442,6 +464,27 @@ void Backend::toggleSplitMode() {
                                                                : QStringLiteral("sequential");
     emit stateChanged();
     planDiscs();
+}
+
+void Backend::toggleDiscExpanded(int discId) {
+    for (int i = 0; i < m_discs.size(); ++i) {
+        QVariantMap d = m_discs[i].toMap();
+        if (d.value(QStringLiteral("id")).toInt() == discId) {
+            d[QStringLiteral("expanded")] = !d.value(QStringLiteral("expanded")).toBool();
+            m_discs[i] = d;
+            emit stateChanged();
+            return;
+        }
+    }
+}
+
+void Backend::setAllDiscsExpanded(bool expanded) {
+    for (int i = 0; i < m_discs.size(); ++i) {
+        QVariantMap d = m_discs[i].toMap();
+        d[QStringLiteral("expanded")] = expanded;
+        m_discs[i] = d;
+    }
+    emit stateChanged();
 }
 
 void Backend::probeDownload(const QString &url, const QString &destDir) {

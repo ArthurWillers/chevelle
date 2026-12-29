@@ -184,7 +184,7 @@ fn draw_section_header(frame: &mut Frame, app: &App, area: Rect) {
         ActiveSection::Discs => match app.target_media {
             TargetMedia::AudioCd => (
                 "3 · Discos · Alvo: CD (~80 min)",
-                "[G] Pendrive (USB)  [M] Mode  [C] Convert  [B] Burn  [E] Erase RW",
+                "[G] Pendrive  [Z] Expandir/Recolher  [M] Mode  [C] Convert  [B] Burn",
             ),
             TargetMedia::UsbPendrive => (
                 "3 · Discos · Alvo: Pendrive (USB)",
@@ -629,9 +629,11 @@ fn draw_disc_preview(frame: &mut Frame, app: &App, area: Rect) {
                 "░".repeat(bar_w.saturating_sub(filled))
             );
 
+            let collapsed = app.collapsed_discs.contains(&disc.id);
+            let arrow = if collapsed { "▸" } else { "▾" };
             lines.push(Line::from(vec![
                 Span::styled(
-                    format!(" CD {} ", disc.id),
+                    format!(" {arrow} CD {} ", disc.id),
                     Style::default().fg(t.accent).add_modifier(Modifier::BOLD),
                 ),
                 Span::styled(
@@ -655,15 +657,17 @@ fn draw_disc_preview(frame: &mut Frame, app: &App, area: Rect) {
                 ),
             ]));
 
-            for (i, track) in disc.tracks.iter().enumerate() {
-                let title_str = truncate(track.display_title(), 46);
-                lines.push(Line::from(vec![
-                    Span::styled(
-                        format!("   {:2}. {:<46} ", i + 1, title_str),
-                        Style::default().fg(t.muted),
-                    ),
-                    Span::styled(format_mm_ss(track.duration), Style::default().fg(t.fg)),
-                ]));
+            if !collapsed {
+                for (i, track) in disc.tracks.iter().enumerate() {
+                    let title_str = truncate(track.display_title(), 46);
+                    lines.push(Line::from(vec![
+                        Span::styled(
+                            format!("   {:2}. {:<46} ", i + 1, title_str),
+                            Style::default().fg(t.muted),
+                        ),
+                        Span::styled(format_mm_ss(track.duration), Style::default().fg(t.fg)),
+                    ]));
+                }
             }
             lines.push(Line::from(""));
         }

@@ -553,6 +553,47 @@ ApplicationWindow {
                                 Layout.fillHeight: true
                                 spacing: 12
 
+                                // Visible warnings & decision reason banner (e.g. missing fpcalc / acoustid_api_key)
+                                Rectangle {
+                                    objectName: "identifyBanner"
+                                    Layout.fillWidth: true
+                                    visible: backend.identifyWarnings.length > 0 || backend.identifyReason !== ""
+                                    implicitHeight: bannerCol.implicitHeight + 20
+                                    radius: Math.max(4, theme.radius)
+                                    color: win.surfaceBg
+                                    border.color: theme.colors.yellow || theme.accent
+                                    border.width: 1
+
+                                    ColumnLayout {
+                                        id: bannerCol
+                                        anchors.fill: parent
+                                        anchors.margins: 10
+                                        spacing: 6
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: backend.identifyReason !== ""
+                                            text: "[!] " + backend.identifyReason
+                                            font.bold: true
+                                            font.pixelSize: 12
+                                            color: theme.colors.yellow || theme.accent
+                                            wrapMode: Text.Wrap
+                                        }
+
+                                        Repeater {
+                                            model: backend.identifyWarnings
+                                            delegate: Label {
+                                                required property string modelData
+                                                Layout.fillWidth: true
+                                                text: "• " + modelData
+                                                font.pixelSize: 11
+                                                color: win.mutedCol
+                                                wrapMode: Text.Wrap
+                                            }
+                                        }
+                                    }
+                                }
+
                                 Label {
                                     Layout.fillWidth: true
                                     visible: backend.candidates.length > 0 && backend.identifyDecision === "ambiguous"
@@ -683,13 +724,28 @@ ApplicationWindow {
                             spacing: 14
 
                             // Audio CD mode
-                            Label {
+                            RowLayout {
                                 visible: backend.targetMedia === "cd"
-                                text: backend.splitMode === "sequential"
-                                      ? qsTr("Split mode: Sequential")
-                                      : qsTr("Split mode: Fill Gaps")
-                                font.pixelSize: 13
-                                color: win.mutedCol
+                                Layout.fillWidth: true
+                                spacing: 10
+
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: backend.splitMode === "sequential"
+                                          ? qsTr("Split mode: Sequential")
+                                          : qsTr("Split mode: Fill Gaps")
+                                    font.pixelSize: 13
+                                    color: win.mutedCol
+                                }
+
+                                Button {
+                                    objectName: "expandAllDiscsButton"
+                                    visible: backend.discs.length > 0
+                                    text: backend.allDiscsExpanded ? qsTr("Collapse All") : qsTr("Expand All")
+                                    Material.roundedScale: theme.radius
+                                    focusPolicy: Qt.NoFocus
+                                    onClicked: backend.setAllDiscsExpanded(!backend.allDiscsExpanded)
+                                }
                             }
 
                             Rectangle {
@@ -710,35 +766,123 @@ ApplicationWindow {
                                     model: backend.discs
                                     spacing: 10
                                     delegate: Rectangle {
+                                        id: discCard
                                         required property var modelData
+                                        readonly property bool isExpanded: Boolean(modelData.expanded)
                                         width: ListView.view.width
-                                        height: 62
+                                        height: discCol.implicitHeight
                                         radius: Math.max(4, theme.radius)
                                         color: theme.background
                                         border.color: win.borderCol
                                         border.width: 1
 
-                                        RowLayout {
-                                            anchors.fill: parent
-                                            anchors.leftMargin: 16
-                                            anchors.rightMargin: 16
-                                            spacing: 14
+                                        ColumnLayout {
+                                            id: discCol
+                                            width: parent.width
+                                            spacing: 0
 
-                                            Label {
-                                                text: qsTr("CD %1").arg(modelData.id)
-                                                font.bold: true
-                                                color: theme.accent
-                                            }
-                                            Label {
+                                            // Clickable disc header (expand / collapse)
+                                            Rectangle {
                                                 Layout.fillWidth: true
-                                                text: qsTr("%Ln tracks", "", modelData.trackCount)
+                                                Layout.preferredHeight: 52
+                                                radius: Math.max(4, theme.radius)
+                                                color: discHeaderHover.hovered ? theme.colors.selection : "transparent"
+
+                                                RowLayout {
+                                                    anchors.fill: parent
+                                                    anchors.leftMargin: 16
+                                                    anchors.rightMargin: 16
+                                                    spacing: 12
+
+                                                    Label {
+                                                        text: discCard.isExpanded ? "▾" : "▸"
+                                                        font.pixelSize: 14
+                                                        color: theme.accent
+                                                    }
+                                                    Label {
+                                                        text: qsTr("CD %1").arg(discCard.modelData.id)
+                                                        font.bold: true
+                                                        color: theme.accent
+                                                    }
+                                                    Label {
+                                                        Layout.fillWidth: true
+                                                        text: qsTr("%Ln tracks", "", discCard.modelData.trackCount)
+                                                    }
+                                                    Label {
+                                                        text: discCard.modelData.totalFormatted + (discCard.modelData.overflow ? " [OVERFLOW]" : (discCard.modelData.nearLimit ? " [NEAR LIMIT]" : " [OK]"))
+                                                        font.bold: true
+                                                        color: discCard.modelData.overflow
+                                                               ? (theme.colors.red || theme.accent)
+                                                               : (discCard.modelData.nearLimit ? (theme.colors.yellow || theme.accent) : (theme.colors.green || theme.foreground))
+                                                    }
+                                                }
+
+                                                HoverHandler { id: discHeaderHover }
+                                                MouseArea {
+                                                    anchors.fill: parent
+                                                    cursorShape: Qt.PointingHandCursor
+                                                    onClicked: backend.toggleDiscExpanded(discCard.modelData.id)
+                                                }
                                             }
-                                            Label {
-                                                text: modelData.totalFormatted + (modelData.overflow ? " [OVERFLOW]" : (modelData.nearLimit ? " [NEAR LIMIT]" : " [OK]"))
-                                                font.bold: true
-                                                color: modelData.overflow
-                                                       ? (theme.colors.red || theme.accent)
-                                                       : (modelData.nearLimit ? (theme.colors.yellow || theme.accent) : (theme.colors.green || theme.foreground))
+
+                                            // Track listing inside this disc
+                                            Rectangle {
+                                                visible: discCard.isExpanded && discCard.modelData.tracks.length > 0
+                                                Layout.fillWidth: true
+                                                Layout.preferredHeight: 1
+                                                color: win.borderCol
+                                                opacity: 0.5
+                                            }
+
+                                            ColumnLayout {
+                                                visible: discCard.isExpanded
+                                                Layout.fillWidth: true
+                                                spacing: 0
+
+                                                Repeater {
+                                                    model: discCard.isExpanded ? discCard.modelData.tracks : []
+                                                    delegate: Rectangle {
+                                                        required property var modelData
+                                                        Layout.fillWidth: true
+                                                        Layout.preferredHeight: 34
+                                                        color: "transparent"
+
+                                                        RowLayout {
+                                                            anchors.fill: parent
+                                                            anchors.leftMargin: 32
+                                                            anchors.rightMargin: 16
+                                                            spacing: 12
+
+                                                            Label {
+                                                                Layout.preferredWidth: 28
+                                                                text: modelData.num + "."
+                                                                font.pixelSize: 12
+                                                                color: win.mutedCol
+                                                            }
+                                                            Label {
+                                                                Layout.fillWidth: true
+                                                                text: modelData.artist !== "" ? (modelData.artist + " — " + modelData.title) : modelData.title
+                                                                font.pixelSize: 12
+                                                                elide: Text.ElideRight
+                                                            }
+                                                            Label {
+                                                                Layout.preferredWidth: 48
+                                                                horizontalAlignment: Text.AlignRight
+                                                                text: modelData.duration
+                                                                font.pixelSize: 12
+                                                                color: win.mutedCol
+                                                            }
+                                                        }
+
+                                                        Rectangle {
+                                                            anchors.bottom: parent.bottom
+                                                            width: parent.width
+                                                            height: 1
+                                                            color: win.borderCol
+                                                            opacity: 0.18
+                                                        }
+                                                    }
+                                                }
                                             }
                                         }
                                     }

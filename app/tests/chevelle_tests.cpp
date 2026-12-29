@@ -199,7 +199,7 @@ private slots:
                       "    echo '{\"drives\":[]}'\n"
                       "    ;;\n"
                       "  identify)\n"
-                      "    echo '{\"target\":\"/tmp\",\"fpcalc_available\":false,\"used_text_fallback\":true,\"warnings\":[],\"decision\":{\"decision\":\"selected\",\"chosen\":{\"candidate\":{\"release_mbid\":\"rel-1\",\"release_group_mbid\":\"rg-1\",\"title\":\"Demo Album\",\"album_artist\":\"Demo Artist\",\"date\":\"1999\",\"status\":\"Official\",\"secondary_types\":[],\"disc_count\":1,\"tracks\":[],\"match_confidence\":0.95,\"from_text_fallback\":false},\"score\":210,\"reasons\":[]},\"alternatives\":[]},\"plan\":{\"release_mbid\":\"rel-1\",\"release_group_mbid\":\"rg-1\",\"album_title\":\"Demo Album\",\"album_artist\":\"Demo Artist\",\"year\":1999,\"file_plans\":[{\"path\":\"/tmp/01.flac\",\"before\":{\"has_cover\":false},\"after\":{\"title\":\"Track One\",\"album\":\"Demo Album\",\"track_number\":1,\"track_total\":1,\"has_cover\":true},\"matched_by\":\"title\"}],\"unmatched_files\":[],\"missing_tracks\":[],\"cover_art_url\":\"\"}}'\n"
+                      "    echo '{\"target\":\"/tmp\",\"fpcalc_available\":false,\"used_text_fallback\":true,\"warnings\":[\"fpcalc (Chromaprint) is not installed\"],\"decision\":{\"decision\":\"selected\",\"chosen\":{\"candidate\":{\"release_mbid\":\"rel-1\",\"release_group_mbid\":\"rg-1\",\"title\":\"Demo Album\",\"album_artist\":\"Demo Artist\",\"date\":\"1999\",\"status\":\"Official\",\"secondary_types\":[],\"disc_count\":1,\"tracks\":[],\"match_confidence\":0.95,\"from_text_fallback\":false},\"score\":210,\"reasons\":[]},\"alternatives\":[]},\"plan\":{\"release_mbid\":\"rel-1\",\"release_group_mbid\":\"rg-1\",\"album_title\":\"Demo Album\",\"album_artist\":\"Demo Artist\",\"year\":1999,\"file_plans\":[{\"path\":\"/tmp/01.flac\",\"before\":{\"has_cover\":false},\"after\":{\"title\":\"Track One\",\"album\":\"Demo Album\",\"track_number\":1,\"track_total\":1,\"has_cover\":true},\"matched_by\":\"title\"}],\"unmatched_files\":[],\"missing_tracks\":[],\"cover_art_url\":\"\"}}'\n"
                       "    ;;\n"
                       "  tag-apply)\n"
                       "    echo '{\"applied_files\":1,\"backup_path\":\"/tmp/backup.json\",\"cover_embedded\":false}'\n"
@@ -234,9 +234,15 @@ private slots:
         backend.openFolder("/tmp");
         QTRY_COMPARE(backend.tracks().size(), 1);
         QTRY_COMPARE(backend.discs().size(), 1);
+        QVERIFY(backend.allDiscsExpanded());
+        backend.toggleDiscExpanded(1);
+        QVERIFY(!backend.allDiscsExpanded());
+        backend.setAllDiscsExpanded(true);
+        QVERIFY(backend.allDiscsExpanded());
 
         backend.identifyCollection();
         QTRY_VERIFY(backend.canApplyTags());
+        QCOMPARE(backend.identifyWarnings().size(), 1);
         QCOMPARE(backend.albumTitle(), QString("Demo Album"));
         QCOMPARE(backend.tagPreview().size(), 1);
 

@@ -21,6 +21,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString splitMode READ splitMode NOTIFY stateChanged)
     Q_PROPERTY(QVariantList tracks READ tracks NOTIFY stateChanged)
     Q_PROPERTY(QVariantList discs READ discs NOTIFY stateChanged)
+    Q_PROPERTY(bool allDiscsExpanded READ allDiscsExpanded NOTIFY stateChanged)
     Q_PROPERTY(QVariantList drives READ drives NOTIFY stateChanged)
     Q_PROPERTY(bool hasLocalDrive READ hasLocalDrive NOTIFY stateChanged)
     Q_PROPERTY(QString primaryDrive READ primaryDrive NOTIFY stateChanged)
@@ -30,6 +31,7 @@ class Backend : public QObject {
     Q_PROPERTY(bool hasYtDlp READ hasYtDlp CONSTANT)
     Q_PROPERTY(QString identifyDecision READ identifyDecision NOTIFY stateChanged)
     Q_PROPERTY(QString identifyReason READ identifyReason NOTIFY stateChanged)
+    Q_PROPERTY(QStringList identifyWarnings READ identifyWarnings NOTIFY stateChanged)
     Q_PROPERTY(QVariantList candidates READ candidates NOTIFY stateChanged)
     Q_PROPERTY(QVariantList tagPreview READ tagPreview NOTIFY stateChanged)
     Q_PROPERTY(QStringList unmatchedFiles READ unmatchedFiles NOTIFY stateChanged)
@@ -79,6 +81,7 @@ public:
     QString splitMode() const { return m_splitMode; }
     QVariantList tracks() const { return m_tracks; }
     QVariantList discs() const { return m_discs; }
+    bool allDiscsExpanded() const;
     QVariantList drives() const { return m_drives; }
     bool hasLocalDrive() const { return !m_drives.isEmpty(); }
     QString primaryDrive() const;
@@ -88,6 +91,7 @@ public:
     bool hasYtDlp() const { return m_hasYtDlp; }
     QString identifyDecision() const { return m_identifyDecision; }
     QString identifyReason() const { return m_identifyReason; }
+    QStringList identifyWarnings() const { return m_identifyWarnings; }
     QVariantList candidates() const { return m_candidates; }
     QVariantList tagPreview() const { return m_tagPreview; }
     QStringList unmatchedFiles() const { return m_unmatchedFiles; }
@@ -139,6 +143,8 @@ public:
     Q_INVOKABLE void applyTags();
     Q_INVOKABLE void undoTags();
     Q_INVOKABLE void toggleSplitMode();
+    Q_INVOKABLE void toggleDiscExpanded(int discId);
+    Q_INVOKABLE void setAllDiscsExpanded(bool expanded);
     Q_INVOKABLE void probeDownload(const QString &url, const QString &destDir = QString());
     Q_INVOKABLE void toggleDownloadItem(int index);
     Q_INVOKABLE void selectAllDownloadItems(bool selected);
@@ -185,6 +191,7 @@ private:
 
     QString m_identifyDecision;
     QString m_identifyReason;
+    QStringList m_identifyWarnings;
     QVariantList m_candidates;
     QVariantList m_tagPreview;
     QStringList m_unmatchedFiles;

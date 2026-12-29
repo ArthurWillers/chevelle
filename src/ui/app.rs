@@ -272,6 +272,7 @@ pub struct App {
     pub usb_layout: UsbLayout,
     pub usb_plan: Option<UsbPlan>,
     pub preview_scroll: usize,
+    pub collapsed_discs: HashSet<usize>,
     pub disc_states: HashMap<usize, DiscBurnState>,
     pub failed_disc_id: Option<usize>,
 
@@ -369,6 +370,7 @@ impl App {
             usb_layout: UsbLayout::Flat,
             usb_plan: None,
             preview_scroll: 0,
+            collapsed_discs: HashSet::new(),
             disc_states: HashMap::new(),
             failed_disc_id: None,
             download: DownloadPaneState {
@@ -1206,6 +1208,13 @@ impl App {
                     && self.target_media == TargetMedia::UsbPendrive =>
             {
                 self.action_export_usb();
+            }
+            KeyCode::Char('z') | KeyCode::Char('Z') if self.section == ActiveSection::Discs => {
+                if self.collapsed_discs.len() == self.discs.len() {
+                    self.collapsed_discs.clear();
+                } else {
+                    self.collapsed_discs = self.discs.iter().map(|d| d.id).collect();
+                }
             }
             KeyCode::Tab => {
                 self.focus = match self.focus {
