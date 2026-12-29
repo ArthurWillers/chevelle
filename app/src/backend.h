@@ -33,6 +33,12 @@ class Backend : public QObject {
     Q_PROPERTY(QString albumYear READ albumYear NOTIFY stateChanged)
     Q_PROPERTY(bool canApplyTags READ canApplyTags NOTIFY stateChanged)
     Q_PROPERTY(bool canUndoTags READ canUndoTags NOTIFY stateChanged)
+    Q_PROPERTY(QString downloadTitle READ downloadTitle NOTIFY stateChanged)
+    Q_PROPERTY(QString downloadFormat READ downloadFormat NOTIFY stateChanged)
+    Q_PROPERTY(QString downloadDest READ downloadDest NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList downloadItems READ downloadItems NOTIFY stateChanged)
+    Q_PROPERTY(QString downloadDoneDir READ downloadDoneDir NOTIFY stateChanged)
+    Q_PROPERTY(QString downloadError READ downloadError NOTIFY stateChanged)
 
 public:
     explicit Backend(QObject *parent = nullptr);
@@ -58,6 +64,12 @@ public:
     QString albumYear() const { return m_albumYear; }
     bool canApplyTags() const { return !m_planJsonPath.isEmpty() && !m_tagPreview.isEmpty(); }
     bool canUndoTags() const { return !m_lastBackupPath.isEmpty(); }
+    QString downloadTitle() const { return m_downloadTitle; }
+    QString downloadFormat() const { return m_downloadFormat; }
+    QString downloadDest() const { return m_downloadDest; }
+    QVariantList downloadItems() const { return m_downloadItems; }
+    QString downloadDoneDir() const { return m_downloadDoneDir; }
+    QString downloadError() const { return m_downloadError; }
 
     void setCoreBinary(const QString &binaryPath) { m_coreBinary = binaryPath; }
     QString coreBinary() const { return m_coreBinary; }
@@ -69,6 +81,11 @@ public:
     Q_INVOKABLE void applyTags();
     Q_INVOKABLE void undoTags();
     Q_INVOKABLE void toggleSplitMode();
+    Q_INVOKABLE void probeDownload(const QString &url);
+    Q_INVOKABLE void toggleDownloadItem(int index);
+    Q_INVOKABLE void cycleDownloadFormat();
+    Q_INVOKABLE void startDownload(const QString &url, const QString &destDir);
+    Q_INVOKABLE void openDownloadedInCollection();
 
 signals:
     void stateChanged();
@@ -102,4 +119,11 @@ private:
     QString m_albumYear;
     QString m_planJsonPath;
     QString m_lastBackupPath;
+
+    QString m_downloadTitle;
+    QString m_downloadFormat = QStringLiteral("flac");
+    QString m_downloadDest;
+    QVariantList m_downloadItems;
+    QString m_downloadDoneDir;
+    QString m_downloadError;
 };

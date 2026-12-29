@@ -19,9 +19,9 @@ ApplicationWindow {
     Material.foreground: theme.foreground
 
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
-    // 0 = Collection, 1 = Identify & Tag, 2 = Discs
+    // 0 = Collection, 1 = Identify & Tag, 2 = Discs, 3 = Download
     property int mode: 0
-    readonly property bool typing: folderDialog.opened
+    readonly property bool typing: folderDialog.opened || downloadUrlField.activeFocus || downloadDestField.activeFocus
 
     Component.onCompleted: backend.refreshDrives()
 
@@ -31,6 +31,7 @@ ApplicationWindow {
     Shortcut { sequence: "1"; enabled: !win.typing; onActivated: win.mode = 0 }
     Shortcut { sequence: "2"; enabled: !win.typing; onActivated: win.mode = 1 }
     Shortcut { sequence: "3"; enabled: !win.typing; onActivated: win.mode = 2 }
+    Shortcut { sequence: "4"; enabled: !win.typing; onActivated: win.mode = 3 }
     Shortcut { sequence: "I"; enabled: !win.typing && backend.folderPath !== ""; onActivated: { win.mode = 1; backend.identifyCollection() } }
     Shortcut { sequence: "A"; enabled: !win.typing && backend.canApplyTags; onActivated: backend.applyTags() }
     Shortcut { sequence: "M"; enabled: !win.typing; onActivated: backend.toggleSplitMode() }
@@ -99,6 +100,15 @@ ApplicationWindow {
                         Material.roundedScale: theme.radius
                         focusPolicy: Qt.NoFocus
                         onClicked: win.mode = 2
+                    }
+
+                    Button {
+                        objectName: "tabDownload"
+                        text: qsTr("Download")
+                        flat: win.mode !== 3
+                        Material.roundedScale: theme.radius
+                        focusPolicy: Qt.NoFocus
+                        onClicked: win.mode = 3
                     }
 
                     Item { Layout.fillWidth: true }
@@ -523,6 +533,169 @@ ApplicationWindow {
                         }
                     }
                 }
+
+                // Page 3: Download audio / playlists via yt-dlp core
+                Item {
+                    ColumnLayout {
+                        anchors.fill: parent
+                        anchors.margins: 20
+                        spacing: 12
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+
+                            TextField {
+                                id: downloadUrlField
+                                objectName: "downloadUrlField"
+                                Layout.fillWidth: true
+                                placeholderText: qsTr("Audio or playlist URL (https://...)")
+                                onAccepted: backend.probeDownload(text)
+                            }
+
+                            Button {
+                                objectName: "probeButton"
+                                text: qsTr("Probe URL")
+                                enabled: downloadUrlField.text.trim() !== "" && !backend.busy
+                                Material.roundedScale: theme.radius
+                                focusPolicy: Qt.NoFocus
+                                onClicked: backend.probeDownload(downloadUrlField.text)
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            spacing: 10
+
+                            TextField {
+                                id: downloadDestField
+                                objectName: "downloadDestField"
+                                Layout.fillWidth: true
+                                text: backend.downloadDest
+                                placeholderText: qsTr("Download folder")
+                            }
+
+                            Button {
+                                objectName: "formatButton"
+                                text: qsTr("Format: %1").arg(backend.downloadFormat)
+                                Material.roundedScale: theme.radius
+                                focusPolicy: Qt.NoFocus
+                                onClicked: backend.cycleDownloadFormat()
+                            }
+
+                            Button {
+                                id: downloadStartButton
+                                objectName: "downloadStartButton"
+                                text: qsTr("Download Selected")
+                                highlighted: true
+                                enabled: downloadUrlField.text.trim() !== "" && !backend.busy
+                                Material.roundedScale: theme.radius
+                                focusPolicy: Qt.NoFocus
+                                onClicked: backend.startDownload(downloadUrlField.text, downloadDestField.text)
+                                contentItem: Label {
+                                    text: downloadStartButton.text
+                                    font: downloadStartButton.font
+                                    color: theme.accentForeground
+                                    horizontalAlignment: Text.AlignHCenter
+                                    verticalAlignment: Text.AlignVCenter
+                                }
+                            }
+                        }
+
+                        Label {
+                            Layout.fillWidth: true
+                            visible: backend.downloadError !== ""
+                            text: backend.downloadError
+                            color: theme.colors.red || theme.accent
+                            wrapMode: Text.Wrap
+                        }
+
+                        ProgressBar {
+                            Layout.fillWidth: true
+                            visible: backend.busy || backend.downloadDoneDir !== ""
+                            indeterminate: backend.busy
+                            value: backend.downloadDoneDir !== "" ? 1.0 : 0.0
+                        }
+
+                        Rectangle {
+                            Layout.fillWidth: true
+                            Layout.fillHeight: true
+                            radius: theme.radius
+                            color: theme.colors.lighter_background || theme.background
+
+                            ListView {
+                                id: downloadList
+                                objectName: "downloadList"
+                                anchors.fill: parent
+                                anchors.margins: 8
+                                clip: true
+                                model: backend.downloadItems
+                                spacing: 4
+                                delegate: Rectangle {
+                                    required property var modelData
+                                    width: ListView.view.width
+                                    height: 44
+                                    radius: Math.min(4, theme.radius)
+                                    color: "transparent"
+
+                                    RowLayout {
+                                        anchors.fill: parent
+                                        anchors.leftMargin: 8
+                                        anchors.rightMargin: 12
+                                        spacing: 10
+
+                                        CheckBox {
+                                            checked: modelData.selected
+                                            focusPolicy: Qt.NoFocus
+                                            onToggled: backend.toggleDownloadItem(modelData.index)
+                                        }
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: modelData.index + ". " + modelData.title
+                                            elide: Text.ElideRight
+                                        }
+
+                                        Label {
+                                            text: modelData.duration
+                                            color: theme.colors.muted || theme.foreground
+                                        }
+                                    }
+                                }
+                            }
+
+                            Label {
+                                anchors.centerIn: parent
+                                visible: downloadList.count === 0
+                                text: qsTr("Paste a URL and press Probe URL to inspect tracks")
+                                color: theme.colors.muted || theme.foreground
+                            }
+                        }
+
+                        RowLayout {
+                            Layout.fillWidth: true
+                            visible: backend.downloadDoneDir !== ""
+                            spacing: 12
+
+                            Label {
+                                Layout.fillWidth: true
+                                text: qsTr("Saved to: %1").arg(backend.downloadDoneDir)
+                                elide: Text.ElideMiddle
+                            }
+
+                            Button {
+                                objectName: "openDownloadedButton"
+                                text: qsTr("Open in Collection")
+                                Material.roundedScale: theme.radius
+                                focusPolicy: Qt.NoFocus
+                                onClicked: {
+                                    backend.openDownloadedInCollection()
+                                    win.mode = 0
+                                }
+                            }
+                        }
+                    }
+                }
             }
 
             // Status bar
@@ -603,7 +776,7 @@ ApplicationWindow {
             Repeater {
                 model: [
                     { keys: "O", action: qsTr("Open audio folder") },
-                    { keys: "1 / 2 / 3", action: qsTr("Switch between Collection, Identify, and Discs") },
+                    { keys: "1 / 2 / 3 / 4", action: qsTr("Switch between Collection, Identify, Discs, and Download") },
                     { keys: "I", action: qsTr("Identify collection") },
                     { keys: "A", action: qsTr("Apply reviewed tags") },
                     { keys: "M", action: qsTr("Switch split mode") },

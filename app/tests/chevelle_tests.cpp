@@ -193,6 +193,12 @@ private slots:
                       "  tag-undo)\n"
                       "    echo '{\"restored_files\":1,\"backup_path\":\"/tmp/backup.json\"}'\n"
                       "    ;;\n"
+                      "  download-probe)\n"
+                      "    echo '{\"url\":\"https://example.com/pl\",\"is_playlist\":true,\"title\":\"Demo Playlist\",\"uploader\":\"Band\",\"item_count\":2,\"total_duration_seconds\":300.0,\"items\":[{\"index\":1,\"id\":\"1\",\"title\":\"First\",\"duration_seconds\":120.0},{\"index\":2,\"id\":\"2\",\"title\":\"Second\",\"duration_seconds\":180.0}]}'\n"
+                      "    ;;\n"
+                      "  download)\n"
+                      "    echo '{\"url\":\"https://example.com/pl\",\"dest_dir\":\"/tmp/dl\",\"format\":\"flac\",\"downloaded_files\":[\"/tmp/dl/01 - First.flac\"]}'\n"
+                      "    ;;\n"
                       "esac\n"));
         QFile::setPermissions(fakeCore, QFile::ReadOwner | QFile::WriteOwner | QFile::ExeOwner);
 
@@ -217,6 +223,16 @@ private slots:
 
         backend.undoTags();
         QTRY_VERIFY(!backend.canUndoTags());
+
+        backend.probeDownload("https://example.com/pl");
+        QTRY_COMPARE(backend.downloadItems().size(), 2);
+        QCOMPARE(backend.downloadTitle(), QString("Demo Playlist"));
+
+        backend.toggleDownloadItem(2);
+        QVERIFY(!backend.downloadItems().at(1).toMap().value("selected").toBool());
+
+        backend.startDownload("https://example.com/pl", "/tmp/dl");
+        QTRY_COMPARE(backend.downloadDoneDir(), QString("/tmp/dl"));
     }
 
     void themeFallsBack() {
@@ -431,11 +447,13 @@ private slots:
         window->requestActivate();
         QVERIFY(QTest::qWaitForWindowActive(window));
 
-        // Verify keyboard navigation between pages (1, 2, 3), folder dialog (O), and help (?)
+        // Verify keyboard navigation between pages (1, 2, 3, 4), folder dialog (O), and help (?)
         QTest::keyClick(window, Qt::Key_2);
         QCOMPARE(window->property("mode").toInt(), 1);
         QTest::keyClick(window, Qt::Key_3);
         QCOMPARE(window->property("mode").toInt(), 2);
+        QTest::keyClick(window, Qt::Key_4);
+        QCOMPARE(window->property("mode").toInt(), 3);
         QTest::keyClick(window, Qt::Key_1);
         QCOMPARE(window->property("mode").toInt(), 0);
 
