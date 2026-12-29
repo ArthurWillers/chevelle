@@ -23,6 +23,18 @@ pub enum ChevelleError {
     WodimNotFound,
 
     #[error(
+        "yt-dlp is not installed or not in PATH.\n\
+         Install it with your package manager:\n  \
+         - Debian/Ubuntu: sudo apt install yt-dlp\n  \
+         - Arch Linux:    sudo pacman -S yt-dlp\n  \
+         - Fedora:        sudo dnf install yt-dlp"
+    )]
+    YtDlpNotFound,
+
+    #[error("Invalid URL '{0}'. Provide a valid http:// or https:// URL.")]
+    InvalidUrl(String),
+
+    #[error(
         "No optical drive detected. Connect a CD/DVD burner or specify a device with --device /dev/sr0."
     )]
     NoOpticalDrive,

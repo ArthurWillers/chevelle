@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::core::downloader::{AudioFormat, AudioQuality};
 use crate::core::splitter::SplitMode;
 
 /// User preferences persisted in XDG config (`$XDG_CONFIG_HOME/chevelle/config.toml`).
@@ -21,6 +22,16 @@ pub struct Preferences {
     pub dest_path: Option<PathBuf>,
     /// Optional local AcoustID API key (never committed to repo).
     pub acoustid_api_key: Option<String>,
+    /// Default output format for `yt-dlp` audio downloads.
+    pub download_format: AudioFormat,
+    /// Default bitrate/quality for lossy downloads.
+    pub download_quality: AudioQuality,
+    /// Optional default folder for downloaded audio.
+    pub download_dir: Option<PathBuf>,
+    /// Skip already-downloaded items using a download archive.
+    pub download_skip_existing: bool,
+    /// Optional browser name for `--cookies-from-browser` (only used when explicitly set by user).
+    pub download_cookies_browser: Option<String>,
 }
 
 impl Default for Preferences {
@@ -36,6 +47,11 @@ impl Default for Preferences {
             source_path: None,
             dest_path: None,
             acoustid_api_key: None,
+            download_format: AudioFormat::Flac,
+            download_quality: AudioQuality::Best,
+            download_dir: None,
+            download_skip_existing: true,
+            download_cookies_browser: None,
         }
     }
 }
