@@ -1039,6 +1039,18 @@ impl App {
                         8 if !val.is_empty() => {
                             self.prefs.burn_device = val;
                         }
+                        17 => {
+                            self.prefs.ai_base_url = (!val.is_empty()).then_some(val);
+                        }
+                        18 => {
+                            self.prefs.ai_model = (!val.is_empty()).then_some(val);
+                        }
+                        19 => {
+                            self.prefs.ai_api_key = (!val.is_empty()).then_some(val);
+                        }
+                        20 => {
+                            self.prefs.ai_acp_command = (!val.is_empty()).then_some(val);
+                        }
                         _ => {}
                     }
                     self.settings.editing = false;
@@ -1091,7 +1103,7 @@ impl App {
 
         // Section 5 (Settings) navigation and editing
         if self.section == ActiveSection::Settings {
-            const TOTAL_ROWS: usize = 15;
+            const TOTAL_ROWS: usize = 21;
             match key.code {
                 KeyCode::Char('q') | KeyCode::Char('Q') => {
                     self.cancel_active_worker();
@@ -1198,6 +1210,34 @@ impl App {
                         14 => {
                             self.prefs.split_mode = self.prefs.split_mode.toggle();
                             self.save_settings_pane();
+                        }
+                        15 => {
+                            self.prefs.ai_enabled = !self.prefs.ai_enabled;
+                            self.save_settings_pane();
+                        }
+                        16 => {
+                            self.prefs.ai_provider = self.prefs.ai_provider.next();
+                            self.save_settings_pane();
+                        }
+                        17 => {
+                            self.settings.edit_buf =
+                                self.prefs.ai_base_url.clone().unwrap_or_default();
+                            self.settings.editing = true;
+                        }
+                        18 => {
+                            self.settings.edit_buf =
+                                self.prefs.ai_model.clone().unwrap_or_default();
+                            self.settings.editing = true;
+                        }
+                        19 => {
+                            self.settings.edit_buf =
+                                self.prefs.ai_api_key.clone().unwrap_or_default();
+                            self.settings.editing = true;
+                        }
+                        20 => {
+                            self.settings.edit_buf =
+                                self.prefs.ai_acp_command.clone().unwrap_or_default();
+                            self.settings.editing = true;
                         }
                         _ => {}
                     }

@@ -158,6 +158,50 @@ pub enum Command {
         /// Optional MusicBrainz release MBID to unify against (resolves ambiguity).
         #[arg(long = "release-mbid")]
         release_mbid: Option<String>,
+        /// Identify each track independently against its own canonical album (for mixed playlists).
+        #[arg(long = "per-track")]
+        per_track: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Optional AI assist for unmatched/ambiguous tracks, or `--verify --plan <file>` to audit existing matches.
+    AiAssist {
+        /// Folder or audio file to assist.
+        path: PathBuf,
+        /// Optional list of specific unmatched file paths to inspect.
+        #[arg(long = "file")]
+        files: Vec<PathBuf>,
+        /// Audit already-matched tracks in `--plan` and suggest verified corrections.
+        #[arg(long)]
+        verify: bool,
+        /// Path to an AlbumTagPlan JSON file used with `--verify`.
+        #[arg(long)]
+        plan: Option<PathBuf>,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Discover installed local AI harnesses (opencode, agy, codex, claude, ollama) and selectable models.
+    AiDiscover {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Search tracks on iTunes (zero-key, crisp covers) and MusicBrainz for manual correction.
+    SearchTrack {
+        /// Free-form search query (e.g. "REM Losing My Religion").
+        #[arg(long)]
+        query: String,
+        /// Optional artist hint for better canonical ranking.
+        #[arg(long)]
+        artist: Option<String>,
+        /// Optional title hint for better canonical ranking.
+        #[arg(long)]
+        title: Option<String>,
+        /// Maximum number of results to return.
+        #[arg(long, default_value_t = 12)]
+        limit: usize,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
@@ -170,9 +214,12 @@ pub enum Command {
         /// Explicit confirmation required before modifying tags.
         #[arg(long)]
         confirm: bool,
-        /// Fetch and embed official front cover art from Cover Art Archive.
+        /// Fetch and embed official front cover art from Cover Art Archive / iTunes CDN.
         #[arg(long = "fetch-cover")]
         fetch_cover: bool,
+        /// Safely rename files to `Artist - Title.ext` (recorded in backup for undo).
+        #[arg(long = "rename-files")]
+        rename_files: bool,
         /// Optional custom backup directory.
         #[arg(long = "backup-dir")]
         backup_dir: Option<PathBuf>,

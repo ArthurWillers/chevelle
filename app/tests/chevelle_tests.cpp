@@ -201,6 +201,9 @@ private slots:
                       "  identify)\n"
                       "    echo '{\"target\":\"/tmp\",\"fpcalc_available\":false,\"used_text_fallback\":true,\"warnings\":[\"fpcalc (Chromaprint) is not installed\"],\"decision\":{\"decision\":\"selected\",\"chosen\":{\"candidate\":{\"release_mbid\":\"rel-1\",\"release_group_mbid\":\"rg-1\",\"title\":\"Demo Album\",\"album_artist\":\"Demo Artist\",\"date\":\"1999\",\"status\":\"Official\",\"secondary_types\":[],\"disc_count\":1,\"tracks\":[],\"match_confidence\":0.95,\"from_text_fallback\":false},\"score\":210,\"reasons\":[]},\"alternatives\":[]},\"plan\":{\"release_mbid\":\"rel-1\",\"release_group_mbid\":\"rg-1\",\"album_title\":\"Demo Album\",\"album_artist\":\"Demo Artist\",\"year\":1999,\"file_plans\":[{\"path\":\"/tmp/01.flac\",\"before\":{\"has_cover\":false},\"after\":{\"title\":\"Track One\",\"album\":\"Demo Album\",\"track_number\":1,\"track_total\":1,\"has_cover\":true},\"matched_by\":\"title\"}],\"unmatched_files\":[],\"missing_tracks\":[],\"cover_art_url\":\"\"}}'\n"
                       "    ;;\n"
+                      "  ai-assist)\n"
+                      "    echo '{\"target\":\"/tmp\",\"fpcalc_available\":false,\"used_text_fallback\":true,\"per_track\":true,\"warnings\":[\"AI verified 1 track(s) and suggested 1 correction(s)\"],\"decision\":{\"decision\":\"none\",\"reason\":\"AI suggested 1 correction(s) out of 1 verified track(s).\"},\"plan\":{\"release_mbid\":\"per-track\",\"release_group_mbid\":\"\",\"album_title\":\"AI Verification (1 corrections)\",\"album_artist\":\"AI suggestion — review before applying\",\"year\":null,\"file_plans\":[{\"path\":\"/tmp/01.flac\",\"before\":{\"has_cover\":false},\"after\":{\"title\":\"Corrected Track\",\"artist\":\"Demo Artist\",\"album\":\"Original Studio Album\",\"year\":1999,\"track_number\":1,\"track_total\":10,\"has_cover\":true},\"matched_by\":\"ai_suggestion\"}],\"unmatched_files\":[],\"missing_tracks\":[],\"cover_art_url\":\"\"}}'\n"
+                      "    ;;\n"
                       "  tag-apply)\n"
                       "    echo '{\"applied_files\":1,\"backup_path\":\"/tmp/backup.json\",\"cover_embedded\":false}'\n"
                       "    ;;\n"
@@ -252,6 +255,33 @@ private slots:
         QCOMPARE(backend.identifyWarnings().size(), 1);
         QCOMPARE(backend.albumTitle(), QString("Demo Album"));
         QCOMPARE(backend.tagPreview().size(), 1);
+        // Default grouping is "album": 1 header + 1 track row
+        QCOMPARE(backend.previewGroupMode(), QString("album"));
+        QCOMPARE(backend.groupedTagPreview().size(), 2);
+        QVERIFY(backend.groupedTagPreview().at(0).toMap().value("isGroupHeader").toBool());
+        const QString grpKey = backend.groupedTagPreview().at(0).toMap().value("groupKey").toString();
+        backend.toggleTagPreviewGroup(grpKey);
+        QCOMPARE(backend.tagPreviewSelectedCount(), 0);
+        backend.toggleTagPreviewGroup(grpKey);
+        QCOMPARE(backend.tagPreviewSelectedCount(), 1);
+        backend.setPreviewGroupMode("flat");
+        QCOMPARE(backend.groupedTagPreview().size(), 1);
+        backend.setPreviewGroupMode("album");
+        backend.dismissIdentifyWarnings();
+        QCOMPARE(backend.identifyWarnings().size(), 0);
+        QCOMPARE(backend.identifyReason(), QString());
+
+        // Verify with AI button is available once matched tracks exist
+        QVERIFY(backend.canVerifyWithAi());
+        backend.loadConfig();
+        QTRY_COMPARE(backend.configBurnDevice(), QString("/dev/sr1"));
+        backend.saveConfig({{"ai_enabled", true}, {"ai_provider", "opencode"}});
+        QTRY_COMPARE(backend.configFeedback(), QString("Saved"));
+        QTRY_VERIFY(!backend.busy());
+        backend.verifyMatchesWithAi();
+        QTRY_VERIFY2(backend.statusMessage().contains("AI suggested 1 correction"), qPrintable(backend.statusMessage()));
+        QCOMPARE(backend.tagPreview().at(0).toMap().value("afterTitle").toString(), QString("Corrected Track"));
+        QCOMPARE(backend.tagPreview().at(0).toMap().value("sourceBadge").toString(), QString("AI"));
 
         backend.applyTags();
         QTRY_VERIFY(backend.canUndoTags());
@@ -553,11 +583,11 @@ private slots:
         QTest::keyClick(window, 'O');
         QCOMPARE(fakePicker.calls, 1);
 
-        // Sidebar logo tile uses the live theme accent as its border color.
-        auto *logoTile = item(window->contentItem(), "sidebarLogoTile");
-        QVERIFY(logoTile);
-        QCOMPARE(logoTile->property("border").value<QObject *>()->property("color").value<QColor>(),
-                 theme.accent());
+        // Sidebar logo renders the borderless wide 64x40 Chevelle pixel-art SVG.
+        auto *logo = item(window->contentItem(), "sidebarLogoTile");
+        QVERIFY(logo);
+        QCOMPARE(logo->property("source").toUrl(), QUrl("qrc:/chevelle-logo.svg"));
+        QVERIFY(logo->width() > logo->height());
 
         auto *help = window->findChild<QObject *>("help");
         QTest::keyClick(window, '?');

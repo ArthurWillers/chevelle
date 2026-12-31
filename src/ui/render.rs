@@ -458,12 +458,16 @@ fn draw_tagging_view(frame: &mut Frame, app: &mut App, area: Rect) {
         )),
         Line::from(""),
         Line::from(Span::styled(
-            "Para reconhecimento completo:",
-            Style::default().fg(t.muted),
+            "Album: chevelle identify <pasta>",
+            Style::default().fg(t.accent),
         )),
         Line::from(Span::styled(
-            "chevelle identify <pasta>",
+            "Mista: chevelle identify --per-track <pasta>",
             Style::default().fg(t.accent),
+        )),
+        Line::from(Span::styled(
+            "IA opcional: chevelle ai-assist <pasta>",
+            Style::default().fg(t.muted),
         )),
     ];
     frame.render_widget(Paragraph::new(info).wrap(Wrap { trim: true }), left_rows[1]);
@@ -980,7 +984,18 @@ fn draw_settings_view(frame: &mut Frame, app: &App, area: Rect) {
         _ => "(nao configurada)".to_string(),
     };
 
-    let rows: [(&str, String); 15] = [
+    let ai_key_display = match p.ai_api_key.as_deref() {
+        Some(k) if !k.is_empty() => {
+            if st.show_api_key {
+                k.to_string()
+            } else {
+                "************".to_string()
+            }
+        }
+        _ => "(nao configurada)".to_string(),
+    };
+
+    let rows: [(&str, String); 21] = [
         (
             "Pasta da colecao (source_path)",
             p.source_path
@@ -1039,6 +1054,34 @@ fn draw_settings_view(frame: &mut Frame, app: &App, area: Rect) {
         (
             "Gravacao · Modo de divisao",
             p.split_mode.label().to_string(),
+        ),
+        (
+            "IA opcional · Ativar (ai_enabled)",
+            format!("[{}]", on_off(p.ai_enabled)),
+        ),
+        (
+            "IA opcional · Provedor (ai_provider)",
+            p.ai_provider.as_str().to_string(),
+        ),
+        (
+            "IA opcional · Base URL (ai_base_url)",
+            p.ai_base_url
+                .clone()
+                .unwrap_or_else(|| "(padrao do provedor)".into()),
+        ),
+        (
+            "IA opcional · Modelo (ai_model)",
+            p.ai_model.clone().unwrap_or_else(|| "(vazio)".into()),
+        ),
+        (
+            "IA opcional · API key ([V] mostrar/ocultar)",
+            ai_key_display,
+        ),
+        (
+            "IA opcional · Comando ACP (ai_acp_command)",
+            p.ai_acp_command
+                .clone()
+                .unwrap_or_else(|| "(desativado)".into()),
         ),
     ];
 

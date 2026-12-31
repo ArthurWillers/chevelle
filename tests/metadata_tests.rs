@@ -4,17 +4,27 @@
 use std::path::PathBuf;
 use std::process::Command;
 
+use chevelle::core::metadata::ai_assist::{
+    AiModelOption, AiProposedMatch, AiTrackInput, AiTrackSuggestion, build_ai_verify_prompt,
+    parse_agy_models_output, parse_ai_suggestions_json, parse_ollama_list_output,
+    parse_opencode_models_output, request_acp_stdio, request_ai_suggestions, request_harness_cli,
+};
 use chevelle::core::metadata::canonical::{
-    CanonicalDecision, DEFAULT_CONFIDENCE_THRESHOLD, LocalTrackInput, ReleaseCandidate,
-    ReleaseTrack, select_canonical_release, unify_album,
+    AlbumTagPlan, CanonicalDecision, DEFAULT_CONFIDENCE_THRESHOLD, LocalTrackInput,
+    ReleaseCandidate, ReleaseTrack, build_single_track_plan, format_clean_filename,
+    has_compilation_title_pattern, is_deluxe_or_remaster_edition, score_candidate,
+    select_best_recording_match, select_canonical_release, select_canonical_release_for_track,
+    select_canonical_release_for_track_with_title, select_ranked_recording_matches, unify_album,
 };
 use chevelle::core::metadata::provider::{
-    MetadataCache, is_error_payload, parse_acoustid_recordings, parse_acoustid_response,
-    parse_filename_query, parse_mb_release_json, parse_mb_search_recordings,
+    AcoustIdReleaseGroup, MetadataCache, RecordingMatch, is_allowed_cover_url, is_error_payload,
+    parse_acoustid_recordings, parse_acoustid_response, parse_deezer_album_meta,
+    parse_deezer_search_json, parse_filename_query, parse_itunes_search_json,
+    parse_mb_release_json, parse_mb_search_recordings, select_prioritized_release_ids,
 };
 use chevelle::core::metadata::tagger::{
-    TagSnapshot, TagState, apply_album_plan_with_backup, read_embedded_cover, read_tag_snapshot,
-    undo_tag_backup,
+    TagSnapshot, TagState, apply_album_plan_with_backup, apply_album_plan_with_covers,
+    apply_album_plan_with_options, read_embedded_cover, read_tag_snapshot, undo_tag_backup,
 };
 use tempfile::TempDir;
 
@@ -580,5 +590,982 @@ fn test_unify_album_matches_ytdlp_filenames_without_recording_mbid() {
     assert_eq!(
         plan.file_plans[2].after.title.as_deref(),
         Some("Never Say Goodbye")
+    );
+}
+
+#[test]
+fn test_per_track_mixed_playlist_plan_applies_distinct_albums_with_backup_and_undo() {
+    let tmp = TempDir::new().unwrap();
+    let wav1 = tmp.path().join("01_Pink_Floyd_-_Time.wav");
+    let wav2 = tmp.path().join("02_Bon_Jovi_-_Livin_On_A_Prayer.wav");
+    write_minimal_wav(&wav1);
+    write_minimal_wav(&wav2);
+
+    let dsotm = official_album();
+    let slippery = ReleaseCandidate {
+        release_mbid: "rel-slippery-1986".into(),
+        release_group_mbid: "rg-slippery".into(),
+        title: "Slippery When Wet".into(),
+        album_artist: "Bon Jovi".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1986-08-18".into()),
+        first_release_date: Some("1986-08-18".into()),
+        country: Some("US".into()),
+        disc_count: 1,
+        tracks: vec![ReleaseTrack {
+            recording_mbid: "rec-prayer".into(),
+            title: "Livin’ on a Prayer".into(),
+            artist: "Bon Jovi".into(),
+            track_number: 3,
+            disc_number: 1,
+            duration_seconds: Some(249.0),
+            isrc: Some("USPR38600003".into()),
+        }],
+        genre: Some("Rock".into()),
+        match_confidence: 0.97,
+        from_text_fallback: false,
+    };
+
+    let fp1 = build_single_track_plan(
+        &LocalTrackInput {
+            path: wav1.clone(),
+            duration_seconds: 413.0,
+            current_tags: read_tag_snapshot(&wav1).unwrap(),
+            recording_mbid: Some("rec-3".into()),
+        },
+        &dsotm,
+        None,
+    )
+    .expect("track 1 should match DSOTM");
+
+    let fp2 = build_single_track_plan(
+        &LocalTrackInput {
+            path: wav2.clone(),
+            duration_seconds: 249.0,
+            current_tags: read_tag_snapshot(&wav2).unwrap(),
+            recording_mbid: None,
+        },
+        &slippery,
+        None,
+    )
+    .expect("track 2 should match Slippery When Wet");
+
+    let mixed_plan = AlbumTagPlan {
+        release_mbid: "per-track".into(),
+        release_group_mbid: String::new(),
+        album_title: "Mixed Playlist (2 tracks matched)".into(),
+        album_artist: "Per-track canonical albums".into(),
+        year: None,
+        file_plans: vec![fp1, fp2],
+        unmatched_files: Vec::new(),
+        missing_tracks: Vec::new(),
+        cover_art_url: None,
+        musicbrainz_url: String::new(),
+    };
+
+    let backup_dir = tmp.path().join("backups");
+    let backup_path = apply_album_plan_with_covers(
+        &mixed_plan,
+        None,
+        &std::collections::HashMap::new(),
+        &backup_dir,
+    )
+    .unwrap();
+
+    let after1 = read_tag_snapshot(&wav1).unwrap();
+    let after2 = read_tag_snapshot(&wav2).unwrap();
+    assert_eq!(after1.album.as_deref(), Some("The Dark Side of the Moon"));
+    assert_eq!(after1.artist.as_deref(), Some("Pink Floyd"));
+    assert_eq!(after2.album.as_deref(), Some("Slippery When Wet"));
+    assert_eq!(after2.artist.as_deref(), Some("Bon Jovi"));
+
+    let restored = undo_tag_backup(&backup_path).unwrap();
+    assert_eq!(restored, 2);
+    assert_eq!(read_tag_snapshot(&wav1).unwrap().album, None);
+    assert_eq!(read_tag_snapshot(&wav2).unwrap().album, None);
+}
+
+#[test]
+fn test_billie_jean_never_matches_unrelated_recording_or_artist() {
+    // 1. AcoustID false positive "Viet Nam" by Jimmy Cliff must be rejected for "Michael Jackson - Billie Jean"
+    let matches = vec![
+        RecordingMatch {
+            mbid: "rec-vietnam".into(),
+            score: 0.99,
+            title: Some("Viet Nam".into()),
+            artist: Some("Jimmy Cliff".into()),
+            release_groups: vec![],
+        },
+        RecordingMatch {
+            mbid: "rec-billie-jean".into(),
+            score: 0.91,
+            title: Some("Billie Jean".into()),
+            artist: Some("Michael Jackson".into()),
+            release_groups: vec![],
+        },
+    ];
+    let picked =
+        select_best_recording_match(&matches, Some("Michael Jackson"), Some("Billie Jean"))
+            .expect("should pick Billie Jean over higher-scoring false positive");
+    assert_eq!(picked.mbid, "rec-billie-jean");
+
+    // When ONLY the wrong recording is returned, must return None (canonical or nothing)
+    let only_wrong = vec![matches[0].clone()];
+    assert!(
+        select_best_recording_match(&only_wrong, Some("Michael Jackson"), Some("Billie Jean"))
+            .is_none()
+    );
+
+    // 2. Even if recording_mbid matches, build_single_track_plan must reject mismatched title/artist
+    let wrong_release = ReleaseCandidate {
+        release_mbid: "rel-wrong".into(),
+        release_group_mbid: "rg-wrong".into(),
+        title: "Wonderful World, Beautiful People".into(),
+        album_artist: "Jimmy Cliff".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1970".into()),
+        first_release_date: Some("1970".into()),
+        country: Some("US".into()),
+        disc_count: 1,
+        tracks: vec![ReleaseTrack {
+            recording_mbid: "rec-vietnam".into(),
+            title: "Viet Nam".into(),
+            artist: "Jimmy Cliff".into(),
+            track_number: 1,
+            disc_number: 1,
+            duration_seconds: Some(294.0),
+            isrc: None,
+        }],
+        genre: None,
+        match_confidence: 0.99,
+        from_text_fallback: false,
+    };
+
+    let billie_file = LocalTrackInput {
+        path: PathBuf::from("/home/avw/Music/26_Michael_Jackson_-_Billie_Jean_Official_Video.mp3"),
+        duration_seconds: 294.0,
+        current_tags: TagSnapshot::default(),
+        recording_mbid: Some("rec-vietnam".into()),
+    };
+    assert!(
+        build_single_track_plan(&billie_file, &wrong_release, None).is_none(),
+        "Billie Jean must NEVER be tagged as Viet Nam"
+    );
+
+    // 3. select_canonical_release_for_track must reject another artist's album (e.g. Toto -> Nightlife by random artist)
+    let decision = select_canonical_release_for_track(
+        &[wrong_release],
+        DEFAULT_CONFIDENCE_THRESHOLD,
+        Some("Michael Jackson"),
+    );
+    assert!(matches!(decision, CanonicalDecision::None { .. }));
+}
+
+#[test]
+fn test_per_track_breaks_tie_between_same_album_official_editions() {
+    let mut us_ed = official_album();
+    us_ed.release_mbid = "rel-us-1973-03-01".into();
+    us_ed.country = Some("US".into());
+    us_ed.date = Some("1973-03-01".into());
+
+    let mut gb_ed = official_album();
+    gb_ed.release_mbid = "rel-gb-1973".into();
+    gb_ed.country = Some("GB".into());
+    gb_ed.date = Some("1973".into());
+
+    // In per-track mode, two official editions of the SAME album must deterministically select one
+    let decision = select_canonical_release_for_track(
+        &[gb_ed, us_ed],
+        DEFAULT_CONFIDENCE_THRESHOLD,
+        Some("Pink Floyd"),
+    );
+    match decision {
+        CanonicalDecision::Selected { chosen, .. } => {
+            assert_eq!(chosen.candidate.release_mbid, "rel-us-1973-03-01");
+        }
+        other => panic!("Expected deterministic tie-break for same-album editions, got {other:?}"),
+    }
+
+    // Two genuinely DIFFERENT studio albums tying must STILL return Ambiguous (canonical or nothing)
+    let mut other_album = official_album();
+    other_album.release_mbid = "rel-other-album".into();
+    other_album.release_group_mbid = "rg-other".into();
+    other_album.title = "Meddle".into();
+    let conflict = select_canonical_release_for_track(
+        &[official_album(), other_album],
+        DEFAULT_CONFIDENCE_THRESHOLD,
+        Some("Pink Floyd"),
+    );
+    assert!(matches!(conflict, CanonicalDecision::Ambiguous { .. }));
+}
+
+#[test]
+fn test_prioritized_release_ids_picks_official_album_before_cap() {
+    // 8 compilations & singles appear BEFORE the original Official studio Album in the API array
+    let recording_json = r#"{
+      "releases": [
+        {"id": "comp-1", "status": "Official", "date": "2010", "release-group": {"id": "rg-c1", "primary-type": "Album", "secondary-types": ["Compilation"]}},
+        {"id": "comp-2", "status": "Official", "date": "2012", "release-group": {"id": "rg-c2", "primary-type": "Album", "secondary-types": ["Compilation"]}},
+        {"id": "single-1", "status": "Official", "date": "1986", "release-group": {"id": "rg-s1", "primary-type": "Single", "secondary-types": []}},
+        {"id": "live-1", "status": "Official", "date": "1995", "release-group": {"id": "rg-l1", "primary-type": "Album", "secondary-types": ["Live"]}},
+        {"id": "boot-1", "status": "Bootleg", "date": "1987", "release-group": {"id": "rg-b1", "primary-type": "Album", "secondary-types": []}},
+        {"id": "comp-3", "status": "Official", "date": "2015", "release-group": {"id": "rg-c3", "primary-type": "Album", "secondary-types": ["Compilation"]}},
+        {"id": "comp-4", "status": "Official", "date": "2018", "release-group": {"id": "rg-c4", "primary-type": "Album", "secondary-types": ["Compilation"]}},
+        {"id": "single-2", "status": "Official", "date": "1986", "release-group": {"id": "rg-s2", "primary-type": "Single", "secondary-types": []}},
+        {"id": "studio-1986", "status": "Official", "country": "US", "date": "1986-08-18", "release-group": {"id": "rg-slippery", "primary-type": "Album", "secondary-types": [], "first-release-date": "1986-08-18"}}
+      ]
+    }"#;
+
+    let top = select_prioritized_release_ids(recording_json, 4);
+    assert_eq!(
+        top.first().map(String::as_str),
+        Some("studio-1986"),
+        "Official studio Album must be ranked #1 even when buried after 8 compilations/singles"
+    );
+}
+
+#[tokio::test]
+async fn test_ai_assist_offline_parser_disabled_guard_and_fake_acp() {
+    use chevelle::core::preferences::{AiProvider, Preferences};
+
+    // 1. Disabled by default -> returns clear human error without network calls
+    let default_prefs = Preferences::default();
+    assert!(!default_prefs.ai_enabled);
+    assert_eq!(default_prefs.ai_provider, AiProvider::None);
+    let track = AiTrackInput {
+        path: PathBuf::from("/music/01_mystery.mp3"),
+        filename: "01_mystery.mp3".into(),
+        duration_seconds: 249.0,
+        current_tags: TagSnapshot::default(),
+        reason: "unmatched".into(),
+        candidates: vec![],
+        proposed_match: None,
+    };
+    let err = request_ai_suggestions(&default_prefs, std::slice::from_ref(&track))
+        .await
+        .expect_err("disabled AI must refuse cleanly");
+    assert!(err.to_string().contains("AI Assist is disabled"));
+
+    // 2. JSON parser supports raw JSON and ```json fenced blocks
+    let fenced = "Here is the result:\n```json\n{\"suggestions\":[{\"filename\":\"01_mystery.mp3\",\"artist\":\"Bon Jovi\",\"title\":\"Livin' on a Prayer\"}]}\n```";
+    let parsed = parse_ai_suggestions_json(fenced).unwrap();
+    assert_eq!(
+        parsed,
+        vec![AiTrackSuggestion {
+            filename: "01_mystery.mp3".into(),
+            release_mbid: None,
+            artist: Some("Bon Jovi".into()),
+            title: Some("Livin' on a Prayer".into()),
+            album: None,
+            note: None,
+        }]
+    );
+
+    // 3. Official ACP stdio bridge tested offline with a temporary fake shell script
+    let tmp = TempDir::new().unwrap();
+    let fake_acp = tmp.path().join("fake-acp.sh");
+    std::fs::write(
+        &fake_acp,
+        "#!/usr/bin/env bash\ncat >/dev/null\necho '{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"suggestions\":[{\"filename\":\"01_mystery.mp3\",\"release_mbid\":\"rel-slippery-1986\"}]}}'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_acp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let acp_prefs = Preferences {
+        ai_enabled: true,
+        ai_provider: AiProvider::Acp,
+        ai_acp_command: Some(fake_acp.to_string_lossy().into_owned()),
+        ..Default::default()
+    };
+
+    let acp_res = request_acp_stdio(&acp_prefs, "{}").await.unwrap();
+    assert_eq!(acp_res.len(), 1);
+    assert_eq!(
+        acp_res[0].release_mbid.as_deref(),
+        Some("rel-slippery-1986")
+    );
+
+    // 4. Discovery parsers for agy, opencode, and ollama
+    let agy_out = "Fetching available models...\ngemini-4-neon-medium\tGemini Neon (Medium)\nclaude-sonnet-5-5-medium\tClaude Sonnet 5.5 (Medium)\n";
+    assert_eq!(
+        parse_agy_models_output(agy_out),
+        vec![
+            AiModelOption {
+                id: "gemini-4-neon-medium".into(),
+                label: "Gemini Neon (Medium)".into()
+            },
+            AiModelOption {
+                id: "claude-sonnet-5-5-medium".into(),
+                label: "Claude Sonnet 5.5 (Medium)".into()
+            },
+        ]
+    );
+    let oc_out = "opencode/big-pickle\nopencode/gpt-5-nano\n";
+    assert_eq!(parse_opencode_models_output(oc_out).len(), 2);
+    let ollama_out = "NAME              ID              SIZE      MODIFIED\nllama3.2:latest   a80c4f17acd5    2.0 GB    2 days ago\n";
+    assert_eq!(
+        parse_ollama_list_output(ollama_out),
+        vec![AiModelOption {
+            id: "llama3.2:latest".into(),
+            label: "llama3.2:latest".into()
+        }]
+    );
+
+    // 5. Fake harness CLI (opencode / codex) tested completely offline
+    let fake_oc = tmp.path().join("fake-opencode.sh");
+    std::fs::write(
+        &fake_oc,
+        "#!/usr/bin/env bash\necho '{\"suggestions\":[{\"filename\":\"01_mystery.mp3\",\"artist\":\"Toto\",\"title\":\"Africa\"}]}'\n",
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&fake_oc, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let oc_res = request_harness_cli(
+        &fake_oc,
+        AiProvider::Opencode,
+        Some("opencode/big-pickle"),
+        "{}",
+    )
+    .await
+    .unwrap();
+    assert_eq!(oc_res[0].artist.as_deref(), Some("Toto"));
+    assert_eq!(oc_res[0].title.as_deref(), Some("Africa"));
+}
+
+#[test]
+fn test_acoustid_releasegroups_prefers_studio_album_over_live_and_fixes_contractions_and_unicode_hyphen()
+ {
+    // 1. Losing My Religion: studio Out of Time recording must beat live bonus recording
+    let matches = vec![
+        RecordingMatch {
+            mbid: "rec-rem-live".into(),
+            score: 0.96,
+            title: Some("Losing My Religion (live)".into()),
+            artist: Some("R.E.M.".into()),
+            release_groups: vec![AcoustIdReleaseGroup {
+                id: "rg-aftp".into(),
+                title: "Automatic for the People".into(),
+                primary_type: Some("Album".into()),
+                secondary_types: vec!["Live".into()],
+                artists: vec!["R.E.M.".into()],
+            }],
+        },
+        RecordingMatch {
+            mbid: "rec-rem-studio".into(),
+            score: 0.95,
+            title: Some("Losing My Religion".into()),
+            artist: Some("R.E.M.".into()),
+            release_groups: vec![AcoustIdReleaseGroup {
+                id: "rg-oot".into(),
+                title: "Out of Time".into(),
+                primary_type: Some("Album".into()),
+                secondary_types: vec![],
+                artists: vec!["R.E.M.".into()],
+            }],
+        },
+    ];
+    let ranked = select_ranked_recording_matches(&matches, None, Some("Losing My Religion"), 2);
+    assert_eq!(ranked[0].mbid, "rec-rem-studio");
+
+    // 2. Canonical release selector also penalizes live track inside a studio album when not requested
+    let aftp_live = ReleaseCandidate {
+        release_mbid: "rel-aftp-live".into(),
+        release_group_mbid: "rg-aftp".into(),
+        title: "Automatic for the People".into(),
+        album_artist: "R.E.M.".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1992-10-05".into()),
+        first_release_date: Some("1992-10-05".into()),
+        country: Some("US".into()),
+        disc_count: 1,
+        tracks: vec![ReleaseTrack {
+            recording_mbid: "rec-rem-live".into(),
+            title: "Losing My Religion (live)".into(),
+            artist: "R.E.M.".into(),
+            track_number: 13,
+            disc_number: 1,
+            duration_seconds: Some(270.0),
+            isrc: None,
+        }],
+        genre: Some("Rock".into()),
+        match_confidence: 0.96,
+        from_text_fallback: false,
+    };
+    let out_of_time = ReleaseCandidate {
+        release_mbid: "rel-oot".into(),
+        release_group_mbid: "rg-oot".into(),
+        title: "Out of Time".into(),
+        album_artist: "R.E.M.".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1991-03-12".into()),
+        first_release_date: Some("1991-03-12".into()),
+        country: Some("US".into()),
+        disc_count: 1,
+        tracks: vec![ReleaseTrack {
+            recording_mbid: "rec-rem-studio".into(),
+            title: "Losing My Religion".into(),
+            artist: "R.E.M.".into(),
+            track_number: 2,
+            disc_number: 1,
+            duration_seconds: Some(268.0),
+            isrc: None,
+        }],
+        genre: Some("Rock".into()),
+        match_confidence: 0.95,
+        from_text_fallback: false,
+    };
+    match select_canonical_release_for_track_with_title(
+        &[aftp_live, out_of_time],
+        DEFAULT_CONFIDENCE_THRESHOLD,
+        Some("R.E.M."),
+        Some("Losing My Religion"),
+    ) {
+        CanonicalDecision::Selected { chosen, .. } => {
+            assert_eq!(chosen.candidate.release_mbid, "rel-oot");
+        }
+        other => panic!("Expected Out of Time over live bonus track, got {other:?}"),
+    }
+
+    // 3. Unicode hyphen U+2010 ("a‐ha") matches ASCII "a-ha"
+    let aha_rel = ReleaseCandidate {
+        release_mbid: "rel-hhhl".into(),
+        release_group_mbid: "rg-hhhl".into(),
+        title: "Hunting High and Low".into(),
+        album_artist: "a\u{2010}ha".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1985".into()),
+        first_release_date: Some("1985".into()),
+        country: Some("US".into()),
+        disc_count: 1,
+        tracks: vec![ReleaseTrack {
+            recording_mbid: "rec-take".into(),
+            title: "Take On Me".into(),
+            artist: "a\u{2010}ha".into(),
+            track_number: 1,
+            disc_number: 1,
+            duration_seconds: Some(228.0),
+            isrc: None,
+        }],
+        genre: None,
+        match_confidence: 0.95,
+        from_text_fallback: false,
+    };
+    let take_file = LocalTrackInput {
+        path: PathBuf::from("/music/12_a-ha_-_Take_On_Me_Official_Video_4K.mp3"),
+        duration_seconds: 228.0,
+        current_tags: TagSnapshot::default(),
+        recording_mbid: None,
+    };
+    assert!(build_single_track_plan(&take_file, &aha_rel, None).is_some());
+
+    // 4. yt-dlp contraction splits ("Geronimo_s", "You_re", "Don_t") match canonical titles
+    let mt_rel = ReleaseCandidate {
+        release_mbid: "rel-mt".into(),
+        release_group_mbid: "rg-mt".into(),
+        title: "In the Middle of Nowhere".into(),
+        album_artist: "Modern Talking".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1986".into()),
+        first_release_date: Some("1986".into()),
+        country: Some("DE".into()),
+        disc_count: 1,
+        tracks: vec![
+            ReleaseTrack {
+                recording_mbid: "rec-gc".into(),
+                title: "Geronimo’s Cadillac".into(),
+                artist: "Modern Talking".into(),
+                track_number: 1,
+                disc_number: 1,
+                duration_seconds: Some(196.0),
+                isrc: None,
+            },
+            ReleaseTrack {
+                recording_mbid: "rec-ymh".into(),
+                title: "You’re My Heart, You’re My Soul".into(),
+                artist: "Modern Talking".into(),
+                track_number: 2,
+                disc_number: 1,
+                duration_seconds: Some(229.0),
+                isrc: None,
+            },
+        ],
+        genre: None,
+        match_confidence: 0.95,
+        from_text_fallback: false,
+    };
+    let gc_file = LocalTrackInput {
+        path: PathBuf::from("/music/06_Modern_Talking_-_Geronimo_s_Cadillac_Video.mp3"),
+        duration_seconds: 196.0,
+        current_tags: TagSnapshot::default(),
+        recording_mbid: None,
+    };
+    let ymh_file = LocalTrackInput {
+        path: PathBuf::from(
+            "/music/07_Modern_Talking_-_You_re_My_Heart_You_re_My_Soul_Official_Video.mp3",
+        ),
+        duration_seconds: 229.0,
+        current_tags: TagSnapshot::default(),
+        recording_mbid: None,
+    };
+    assert!(build_single_track_plan(&gc_file, &mt_rel, None).is_some());
+    assert!(build_single_track_plan(&ymh_file, &mt_rel, None).is_some());
+
+    let journey_rel = ReleaseCandidate {
+        release_mbid: "rel-escape".into(),
+        release_group_mbid: "rg-escape".into(),
+        title: "Escape".into(),
+        album_artist: "Journey".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1981".into()),
+        first_release_date: Some("1981".into()),
+        country: Some("US".into()),
+        disc_count: 1,
+        tracks: vec![ReleaseTrack {
+            recording_mbid: "rec-dsb".into(),
+            title: "Don’t Stop Believin’".into(),
+            artist: "Journey".into(),
+            track_number: 1,
+            disc_number: 1,
+            duration_seconds: Some(251.0),
+            isrc: None,
+        }],
+        genre: None,
+        match_confidence: 0.95,
+        from_text_fallback: false,
+    };
+    let dsb_file = LocalTrackInput {
+        path: PathBuf::from("/music/33_Journey_-_Don_t_Stop_Believin_Official_Audio.mp3"),
+        duration_seconds: 251.0,
+        current_tags: TagSnapshot::default(),
+        recording_mbid: None,
+    };
+    assert!(build_single_track_plan(&dsb_file, &journey_rel, None).is_some());
+}
+
+#[test]
+fn test_itunes_search_parser_ranks_studio_album_over_greatest_hits() {
+    let fixture = r#"{
+      "resultCount": 3,
+      "results": [
+        {
+          "wrapperType": "track",
+          "kind": "song",
+          "artistName": "R.E.M.",
+          "collectionName": "Part Lies, Part Heart, Part Truth, Part Garbage 1982-2011 (Greatest Hits)",
+          "trackName": "Losing My Religion",
+          "releaseDate": "2011-11-11T08:00:00Z",
+          "trackNumber": 20,
+          "trackCount": 40,
+          "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/100x100bb.jpg"
+        },
+        {
+          "wrapperType": "track",
+          "kind": "song",
+          "artistName": "R.E.M.",
+          "collectionName": "Out of Time",
+          "trackName": "Losing My Religion",
+          "releaseDate": "1991-03-12T08:00:00Z",
+          "trackNumber": 2,
+          "trackCount": 11,
+          "discNumber": 1,
+          "discCount": 1,
+          "primaryGenreName": "Alternative",
+          "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/oot/100x100bb.jpg",
+          "trackViewUrl": "https://music.apple.com/album/out-of-time/123"
+        },
+        {
+          "wrapperType": "track",
+          "kind": "song",
+          "artistName": "Cover Band",
+          "collectionName": "Rock Tribute",
+          "trackName": "Losing My Religion",
+          "releaseDate": "2020-01-01T08:00:00Z",
+          "artworkUrl100": "https://is1-ssl.mzstatic.com/image/thumb/cov/100x100bb.jpg"
+        }
+      ]
+    }"#;
+
+    let parsed = parse_itunes_search_json(fixture, Some("R.E.M."), Some("Losing My Religion"));
+    assert_eq!(parsed.len(), 2, "incompatible artist must be filtered out");
+    assert_eq!(parsed[0].album, "Out of Time");
+    assert_eq!(
+        parsed[0].cover_art_url.as_deref(),
+        Some("https://is1-ssl.mzstatic.com/image/thumb/oot/600x600bb.jpg")
+    );
+    assert!(parsed[0].canonical_score > parsed[1].canonical_score);
+}
+
+#[test]
+fn test_tag_apply_with_opt_in_rename_and_undo_restores_filename_and_tags() {
+    let tmp = TempDir::new().unwrap();
+    let wav_path = tmp.path().join("01_track.wav");
+    write_minimal_wav(&wav_path);
+
+    let album = official_album();
+    let plan = unify_album(
+        &[LocalTrackInput {
+            path: wav_path.clone(),
+            duration_seconds: 90.0,
+            current_tags: TagSnapshot::default(),
+            recording_mbid: Some("rec-1".into()),
+        }],
+        &album,
+        None,
+    );
+    assert_eq!(
+        plan.file_plans[0].proposed_filename.as_deref(),
+        Some("Pink Floyd - Speak to Me.wav")
+    );
+    assert_eq!(
+        format_clean_filename(
+            &TagSnapshot {
+                artist: Some("AC/DC".into()),
+                title: Some("T.N.T.: Live?".into()),
+                ..Default::default()
+            },
+            &wav_path,
+        )
+        .as_deref(),
+        Some("AC DC - T.N.T. Live.wav")
+    );
+
+    let backup_dir = tmp.path().join("backups");
+    let res = apply_album_plan_with_options(
+        &plan,
+        None,
+        &std::collections::HashMap::new(),
+        &backup_dir,
+        true,
+    )
+    .unwrap();
+    assert_eq!(res.applied_files, 1);
+    assert_eq!(res.renamed_files, 1);
+
+    let renamed = tmp.path().join("Pink Floyd - Speak to Me.wav");
+    assert!(!wav_path.exists());
+    assert!(renamed.exists());
+    assert_eq!(
+        read_tag_snapshot(&renamed).unwrap().title.as_deref(),
+        Some("Speak to Me")
+    );
+
+    let restored = undo_tag_backup(&res.backup_path).unwrap();
+    assert_eq!(restored, 1);
+    assert!(wav_path.exists(), "undo must restore original filename");
+    assert!(!renamed.exists());
+    assert_eq!(read_tag_snapshot(&wav_path).unwrap().title, None);
+}
+
+#[test]
+fn test_ai_assist_strips_ansi_and_parses_album_hint() {
+    let noisy = "\x1b[32mThinking...\x1b[0m\n\x1b[1m{\"suggestions\":[{\"filename\":\"13_Losing_My_Religion.mp3\",\"artist\":\"R.E.M.\",\"title\":\"Losing My Religion\",\"album\":\"Out of Time\"}]}\x1b[0m\n";
+    let parsed = parse_ai_suggestions_json(noisy).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].artist.as_deref(), Some("R.E.M."));
+    assert_eq!(parsed[0].title.as_deref(), Some("Losing My Religion"));
+    assert_eq!(parsed[0].album.as_deref(), Some("Out of Time"));
+}
+
+#[test]
+fn test_deezer_search_parser_finds_man_in_the_box_and_shot_in_the_dark() {
+    let aic_fixture = r#"{
+      "data": [
+        {
+          "id": 1001,
+          "title": "Rooster",
+          "link": "https://www.deezer.com/track/1001",
+          "artist": { "name": "Alice in Chains" },
+          "album": {
+            "id": 2001,
+            "title": "Dirt",
+            "cover_big": "https://cdn-images.dzcdn.net/images/cover/dirt/500x500-000000-80-0-0.jpg"
+          }
+        },
+        {
+          "id": 1002,
+          "title": "Man in the Box",
+          "link": "https://www.deezer.com/track/1002",
+          "artist": { "name": "Alice in Chains" },
+          "album": {
+            "id": 2002,
+            "title": "Facelift",
+            "cover_big": "https://cdn-images.dzcdn.net/images/cover/e35ea43ea08ab9a2fc3d542470acf47b/500x500-000000-80-0-0.jpg"
+          }
+        }
+      ]
+    }"#;
+    let parsed_aic = parse_deezer_search_json(
+        aic_fixture,
+        Some("Alice In Chains Man in the Box"),
+        Some("Alice in Chains"),
+        Some("Man in the Box"),
+    );
+    assert_eq!(parsed_aic.len(), 1);
+    assert_eq!(parsed_aic[0].0.album, "Facelift");
+    assert_eq!(parsed_aic[0].1, Some(2002));
+    assert!(is_allowed_cover_url(
+        parsed_aic[0].0.cover_art_url.as_deref().unwrap()
+    ));
+
+    let ozzy_fixture = r#"{
+      "data": [
+        {
+          "id": 3001,
+          "title": "Shot in the Dark",
+          "link": "https://www.deezer.com/track/3001",
+          "artist": { "name": "Ozzy Osbourne" },
+          "album": {
+            "id": 4001,
+            "title": "The Ultimate Sin",
+            "cover_big": "https://cdn-images.dzcdn.net/images/cover/cad1a69b4978ff056fd5af5200384335/500x500-000000-80-0-0.jpg"
+          }
+        },
+        {
+          "id": 3002,
+          "title": "Shot in the Dark",
+          "link": "https://www.deezer.com/track/3002",
+          "artist": { "name": "Ozzy Osbourne" },
+          "album": {
+            "id": 4002,
+            "title": "The Essential Ozzy Osbourne",
+            "cover_big": "https://cdn-images.dzcdn.net/images/cover/ess/500x500-000000-80-0-0.jpg"
+          }
+        }
+      ]
+    }"#;
+    let parsed_ozzy = parse_deezer_search_json(
+        ozzy_fixture,
+        Some("Ozzy Osbourne Shot in the Dark"),
+        Some("Ozzy Osbourne"),
+        Some("Shot in the Dark"),
+    );
+    assert_eq!(parsed_ozzy.len(), 2);
+    assert_eq!(
+        parsed_ozzy[0].0.album, "The Ultimate Sin",
+        "Bare 'ultimate' must not penalize studio album 'The Ultimate Sin'"
+    );
+    assert!(parsed_ozzy[0].0.canonical_score > parsed_ozzy[1].0.canonical_score);
+
+    let album_meta_json = r#"{
+      "release_date": "1986-02-22",
+      "record_type": "album",
+      "nb_tracks": 9,
+      "artist": { "name": "Ozzy Osbourne" },
+      "genres": { "data": [{ "name": "Metal" }] },
+      "tracks": { "data": [{ "id": 3001, "track_position": 1 }] }
+    }"#;
+    let meta = parse_deezer_album_meta(album_meta_json).unwrap();
+    assert_eq!(meta.year, Some(1986));
+    assert!(!meta.is_compilation);
+    assert_eq!(meta.track_total, Some(9));
+    assert_eq!(meta.genre.as_deref(), Some("Metal"));
+    assert_eq!(meta.track_positions.get(&3001), Some(&1));
+}
+
+#[test]
+fn test_disguised_compilations_and_deluxe_penalties() {
+    assert!(has_compilation_title_pattern("25 Years of Disco-Pop"));
+    assert!(has_compilation_title_pattern("First Harvest 1984-1992"));
+    assert!(has_compilation_title_pattern(
+        "Every Breath You Take: The Classics"
+    ));
+    assert!(has_compilation_title_pattern("Solid Gold 80s"));
+    assert!(has_compilation_title_pattern("Ultimate Hits 1980–2000"));
+    assert!(!has_compilation_title_pattern("The Ultimate Sin"));
+    assert!(!has_compilation_title_pattern("Gold Against the Soul"));
+    assert!(!has_compilation_title_pattern("Slippery When Wet"));
+
+    assert!(is_deluxe_or_remaster_edition(
+        "Slippery When Wet (Deluxe Edition)"
+    ));
+    assert!(is_deluxe_or_remaster_edition(
+        "Hunting High and Low (Remastered)"
+    ));
+    assert!(!is_deluxe_or_remaster_edition("Slippery When Wet"));
+
+    let standard = ReleaseCandidate {
+        release_mbid: "rel-std".into(),
+        release_group_mbid: "rg-sww".into(),
+        title: "Slippery When Wet".into(),
+        album_artist: "Bon Jovi".into(),
+        primary_type: Some("Album".into()),
+        secondary_types: vec![],
+        status: Some("Official".into()),
+        date: Some("1986-08-18".into()),
+        first_release_date: Some("1986-08-18".into()),
+        country: Some("US".into()),
+        disc_count: 1,
+        tracks: vec![],
+        genre: Some("Rock".into()),
+        match_confidence: 0.96,
+        from_text_fallback: false,
+    };
+    let deluxe = ReleaseCandidate {
+        release_mbid: "rel-dlx".into(),
+        title: "Slippery When Wet (Deluxe Edition)".into(),
+        ..standard.clone()
+    };
+    let disguised_comp = ReleaseCandidate {
+        release_mbid: "rel-comp".into(),
+        release_group_mbid: "rg-comp".into(),
+        title: "First Harvest 1984-1992".into(),
+        album_artist: "Alphaville".into(),
+        ..standard.clone()
+    };
+    assert!(disguised_comp.is_penalized_source());
+    assert!(!standard.is_penalized_source());
+    assert!(
+        score_candidate(&standard, Some(1986)).score > score_candidate(&deluxe, Some(1986)).score
+    );
+    assert!(
+        score_candidate(&standard, Some(1986)).score
+            > score_candidate(&disguised_comp, Some(1986)).score
+    );
+}
+
+#[test]
+fn test_ai_json_extractor_handles_prose_with_extra_braces() {
+    let response = "Note: use format {key: val} as metadata hint (ignore {debug: true}).\n\
+        Actual answer:\n\
+        {\"suggestions\":[{\"filename\":\"56_Ozzy_Osbourne_-_Shot_In_The_Dark.mp3\",\"artist\":\"Ozzy Osbourne\",\"title\":\"Shot in the Dark\",\"album\":\"The Ultimate Sin\",\"note\":\"studio {1986}\"}]}\n\
+        Hope that helps {ok}!";
+    let parsed = parse_ai_suggestions_json(response).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].artist.as_deref(), Some("Ozzy Osbourne"));
+    assert_eq!(parsed[0].title.as_deref(), Some("Shot in the Dark"));
+    assert_eq!(parsed[0].album.as_deref(), Some("The Ultimate Sin"));
+    assert_eq!(parsed[0].note.as_deref(), Some("studio {1986}"));
+}
+
+#[test]
+fn test_album_tag_plan_deserializes_partial_before_snapshot_without_has_cover() {
+    let json = r#"{
+      "release_mbid": "per-track",
+      "file_plans": [
+        {
+          "path": "/music/56_Ozzy_Osbourne_-_Shot_In_The_Dark.mp3",
+          "before": {},
+          "after": {
+            "title": "Shot in the Dark",
+            "artist": "Ozzy Osbourne",
+            "album": "The Ultimate Sin"
+          },
+          "matched_by": "manual_search"
+        }
+      ]
+    }"#;
+    let plan: AlbumTagPlan = serde_json::from_str(json).expect("partial TagSnapshot must parse");
+    assert_eq!(plan.file_plans.len(), 1);
+    assert!(!plan.file_plans[0].before.has_cover);
+    assert!(!plan.file_plans[0].after.has_cover);
+    assert_eq!(
+        plan.file_plans[0].after.title.as_deref(),
+        Some("Shot in the Dark")
+    );
+}
+
+#[test]
+fn test_ai_verify_prompt_includes_proposed_match_and_omit_rule() {
+    let input = AiTrackInput {
+        path: PathBuf::from("/music/24_Toto_-_Africa.mp3"),
+        filename: "24_Toto_-_Africa.mp3".into(),
+        duration_seconds: 295.0,
+        current_tags: TagSnapshot::default(),
+        reason: "verify_match".into(),
+        candidates: vec![],
+        proposed_match: Some(AiProposedMatch {
+            title: Some("Africa".into()),
+            artist: Some("Karl Wolf".into()),
+            album: Some("Nightlife".into()),
+            year: Some(2009),
+            matched_by: "recording_mbid".into(),
+        }),
+    };
+    let prompt = build_ai_verify_prompt(&[input]);
+    assert!(prompt.contains("verify_match"));
+    assert!(prompt.contains("Karl Wolf"));
+    assert!(prompt.contains("Nightlife"));
+    assert!(prompt.contains("OMIT"));
+    // Empty suggestions list means all already-matched tracks look correct.
+    let parsed_ok = parse_ai_suggestions_json("{\"suggestions\":[]}").unwrap();
+    assert!(parsed_ok.is_empty());
+}
+
+#[test]
+fn test_unify_album_cover_urls_uses_one_cover_per_album() {
+    use chevelle::core::metadata::canonical::{FileTagPlan, unify_album_cover_urls};
+    let mut plan = AlbumTagPlan {
+        release_mbid: "per-track".into(),
+        release_group_mbid: String::new(),
+        album_title: "Mixed".into(),
+        album_artist: "Various".into(),
+        year: None,
+        file_plans: vec![
+            FileTagPlan {
+                path: PathBuf::from("/music/beat_it.mp3"),
+                before: TagSnapshot::default(),
+                after: TagSnapshot {
+                    title: Some("Beat It".into()),
+                    artist: Some("Michael Jackson".into()),
+                    album: Some("Thriller".into()),
+                    album_artist: Some("Michael Jackson".into()),
+                    ..Default::default()
+                },
+                matched_by: "itunes_fallback".into(),
+                cover_art_url: Some("https://is1-ssl.mzstatic.com/thriller-a/600x600bb.jpg".into()),
+                release_group_mbid: None,
+                proposed_filename: None,
+            },
+            FileTagPlan {
+                path: PathBuf::from("/music/billie_jean.mp3"),
+                before: TagSnapshot::default(),
+                after: TagSnapshot {
+                    title: Some("Billie Jean".into()),
+                    artist: Some("Michael Jackson".into()),
+                    album: Some("Thriller".into()),
+                    album_artist: Some("Michael Jackson".into()),
+                    ..Default::default()
+                },
+                matched_by: "recording_mbid".into(),
+                cover_art_url: Some("https://coverartarchive.org/release/rel-1/front-500".into()),
+                release_group_mbid: None,
+                proposed_filename: None,
+            },
+        ],
+        unmatched_files: vec![],
+        missing_tracks: vec![],
+        cover_art_url: None,
+        musicbrainz_url: String::new(),
+    };
+
+    unify_album_cover_urls(&mut plan);
+    assert_eq!(
+        plan.file_plans[0].cover_art_url,
+        plan.file_plans[1].cover_art_url
+    );
+    assert_eq!(
+        plan.file_plans[0].cover_art_url.as_deref(),
+        Some("https://is1-ssl.mzstatic.com/thriller-a/600x600bb.jpg")
     );
 }

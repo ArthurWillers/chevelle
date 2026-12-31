@@ -1,7 +1,9 @@
 #pragma once
 
 #include <QEventLoopLocker>
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QJsonObject>
 #include <QObject>
 #include <QPointer>
 #include <QProcess>
@@ -33,13 +35,35 @@ class Backend : public QObject {
     Q_PROPERTY(QString identifyReason READ identifyReason NOTIFY stateChanged)
     Q_PROPERTY(QStringList identifyWarnings READ identifyWarnings NOTIFY stateChanged)
     Q_PROPERTY(bool identifyActive READ identifyActive NOTIFY stateChanged)
+    Q_PROPERTY(int identifyCurrent READ identifyCurrent NOTIFY stateChanged)
+    Q_PROPERTY(int identifyTotal READ identifyTotal NOTIFY stateChanged)
+    Q_PROPERTY(bool identifyPerTrackMode READ identifyPerTrackMode NOTIFY stateChanged)
+    Q_PROPERTY(bool isMixedPlaylistHint READ isMixedPlaylistHint NOTIFY stateChanged)
     Q_PROPERTY(bool applyTagsActive READ applyTagsActive NOTIFY stateChanged)
     Q_PROPERTY(QString taggingStage READ taggingStage NOTIFY stateChanged)
     Q_PROPERTY(QVariantList candidates READ candidates NOTIFY stateChanged)
     Q_PROPERTY(int focusedCandidateIndex READ focusedCandidateIndex NOTIFY stateChanged)
     Q_PROPERTY(bool previewingCandidate READ previewingCandidate NOTIFY stateChanged)
     Q_PROPERTY(QVariantList tagPreview READ tagPreview NOTIFY stateChanged)
+    Q_PROPERTY(QString previewGroupMode READ previewGroupMode NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList groupedTagPreview READ groupedTagPreview NOTIFY stateChanged)
+    Q_PROPERTY(QVariantMap focusedPreviewTrack READ focusedPreviewTrack NOTIFY stateChanged)
+    Q_PROPERTY(int tagPreviewSelectedCount READ tagPreviewSelectedCount NOTIFY stateChanged)
+    Q_PROPERTY(bool allTagPreviewSelected READ allTagPreviewSelected NOTIFY stateChanged)
+    Q_PROPERTY(int focusedPreviewIndex READ focusedPreviewIndex NOTIFY stateChanged)
+    Q_PROPERTY(bool renameFilesOnApply READ renameFilesOnApply NOTIFY stateChanged)
     Q_PROPERTY(QStringList unmatchedFiles READ unmatchedFiles NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList unmatchedTrackRows READ unmatchedTrackRows NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList manualSearchResults READ manualSearchResults NOTIFY stateChanged)
+    Q_PROPERTY(bool manualSearchBusy READ manualSearchBusy NOTIFY stateChanged)
+    Q_PROPERTY(QString activeFixPath READ activeFixPath NOTIFY stateChanged)
+    Q_PROPERTY(QString activeFixFile READ activeFixFile NOTIFY stateChanged)
+    Q_PROPERTY(QString activeFixTitle READ activeFixTitle NOTIFY stateChanged)
+    Q_PROPERTY(QString activeFixArtist READ activeFixArtist NOTIFY stateChanged)
+    Q_PROPERTY(QString activeFixAlbum READ activeFixAlbum NOTIFY stateChanged)
+    Q_PROPERTY(QString activeFixYear READ activeFixYear NOTIFY stateChanged)
+    Q_PROPERTY(QString activeFixTrackNum READ activeFixTrackNum NOTIFY stateChanged)
+    Q_PROPERTY(QString activeFixFilename READ activeFixFilename NOTIFY stateChanged)
     Q_PROPERTY(QStringList missingTracks READ missingTracks NOTIFY stateChanged)
     Q_PROPERTY(QString coverUrl READ coverUrl NOTIFY stateChanged)
     Q_PROPERTY(QString activeCoverUrl READ activeCoverUrl NOTIFY stateChanged)
@@ -53,6 +77,8 @@ class Backend : public QObject {
     Q_PROPERTY(QString activeAlbumMeta READ activeAlbumMeta NOTIFY stateChanged)
     Q_PROPERTY(bool canApplyTags READ canApplyTags NOTIFY stateChanged)
     Q_PROPERTY(bool canUndoTags READ canUndoTags NOTIFY stateChanged)
+    Q_PROPERTY(bool canUseAiAssist READ canUseAiAssist NOTIFY stateChanged)
+    Q_PROPERTY(bool canVerifyWithAi READ canVerifyWithAi NOTIFY stateChanged)
 
     // Download section state (probe first -> select -> overall & per-track live progress)
     Q_PROPERTY(QString downloadTitle READ downloadTitle NOTIFY stateChanged)
@@ -95,6 +121,13 @@ class Backend : public QObject {
     Q_PROPERTY(bool configNormalizeAudio READ configNormalizeAudio NOTIFY stateChanged)
     Q_PROPERTY(bool configCdText READ configCdText NOTIFY stateChanged)
     Q_PROPERTY(bool configVerifyAfterBurn READ configVerifyAfterBurn NOTIFY stateChanged)
+    Q_PROPERTY(bool configAiEnabled READ configAiEnabled NOTIFY stateChanged)
+    Q_PROPERTY(QString configAiProvider READ configAiProvider NOTIFY stateChanged)
+    Q_PROPERTY(QString configAiBaseUrl READ configAiBaseUrl NOTIFY stateChanged)
+    Q_PROPERTY(QString configAiModel READ configAiModel NOTIFY stateChanged)
+    Q_PROPERTY(QString configAiApiKey READ configAiApiKey NOTIFY stateChanged)
+    Q_PROPERTY(QString configAiAcpCommand READ configAiAcpCommand NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList discoveredAiProviders READ discoveredAiProviders NOTIFY stateChanged)
     Q_PROPERTY(QString configFeedback READ configFeedback NOTIFY stateChanged)
 
 public:
@@ -119,13 +152,35 @@ public:
     QString identifyReason() const { return m_identifyReason; }
     QStringList identifyWarnings() const { return m_identifyWarnings; }
     bool identifyActive() const { return m_identifyActive; }
+    int identifyCurrent() const { return m_identifyCurrent; }
+    int identifyTotal() const { return m_identifyTotal; }
+    bool identifyPerTrackMode() const { return m_identifyPerTrackMode; }
+    bool isMixedPlaylistHint() const;
     bool applyTagsActive() const { return m_applyTagsActive; }
     QString taggingStage() const { return m_taggingStage; }
     QVariantList candidates() const { return m_candidates; }
     int focusedCandidateIndex() const { return m_focusedCandidateIndex; }
     bool previewingCandidate() const;
     QVariantList tagPreview() const { return m_tagPreview; }
+    QString previewGroupMode() const { return m_previewGroupMode; }
+    QVariantList groupedTagPreview() const { return m_groupedTagPreview; }
+    QVariantMap focusedPreviewTrack() const;
+    int tagPreviewSelectedCount() const;
+    bool allTagPreviewSelected() const;
+    int focusedPreviewIndex() const { return m_focusedPreviewIndex; }
+    bool renameFilesOnApply() const { return m_renameFilesOnApply; }
     QStringList unmatchedFiles() const { return m_unmatchedFiles; }
+    QVariantList unmatchedTrackRows() const { return m_unmatchedTrackRows; }
+    QVariantList manualSearchResults() const { return m_manualSearchResults; }
+    bool manualSearchBusy() const { return m_manualSearchBusy; }
+    QString activeFixPath() const { return m_activeFixPath; }
+    QString activeFixFile() const { return m_activeFixFile; }
+    QString activeFixTitle() const { return m_activeFixTitle; }
+    QString activeFixArtist() const { return m_activeFixArtist; }
+    QString activeFixAlbum() const { return m_activeFixAlbum; }
+    QString activeFixYear() const { return m_activeFixYear; }
+    QString activeFixTrackNum() const { return m_activeFixTrackNum; }
+    QString activeFixFilename() const { return m_activeFixFilename; }
     QStringList missingTracks() const { return m_missingTracks; }
     QString coverUrl() const { return m_coverUrl; }
     QString activeCoverUrl() const;
@@ -137,8 +192,10 @@ public:
     QString activeAlbumArtist() const;
     QString activeAlbumYear() const;
     QString activeAlbumMeta() const;
-    bool canApplyTags() const { return !m_planJsonPath.isEmpty() && !m_tagPreview.isEmpty(); }
+    bool canApplyTags() const { return !m_filePlansJson.isEmpty() && tagPreviewSelectedCount() > 0; }
     bool canUndoTags() const { return !m_lastBackupPath.isEmpty(); }
+    bool canUseAiAssist() const;
+    bool canVerifyWithAi() const;
 
     QString downloadTitle() const { return m_downloadTitle; }
     QString downloadFormat() const { return m_downloadFormat; }
@@ -178,6 +235,13 @@ public:
     bool configNormalizeAudio() const { return m_configNormalizeAudio; }
     bool configCdText() const { return m_configCdText; }
     bool configVerifyAfterBurn() const { return m_configVerifyAfterBurn; }
+    bool configAiEnabled() const { return m_configAiEnabled; }
+    QString configAiProvider() const { return m_configAiProvider; }
+    QString configAiBaseUrl() const { return m_configAiBaseUrl; }
+    QString configAiModel() const { return m_configAiModel; }
+    QString configAiApiKey() const { return m_configAiApiKey; }
+    QString configAiAcpCommand() const { return m_configAiAcpCommand; }
+    QVariantList discoveredAiProviders() const { return m_discoveredAiProviders; }
     QString configFeedback() const { return m_configFeedback; }
 
     void setCoreBinary(const QString &binaryPath) { m_coreBinary = binaryPath; }
@@ -190,8 +254,24 @@ public:
     Q_INVOKABLE void pickUsbFolder();
     Q_INVOKABLE void refreshDrives();
     Q_INVOKABLE void identifyCollection();
+    Q_INVOKABLE void identifyPerTrack();
+    Q_INVOKABLE void runAiAssist();
+    Q_INVOKABLE void verifyMatchesWithAi();
     Q_INVOKABLE void focusCandidate(int index);
     Q_INVOKABLE void chooseCandidate(const QString &releaseMbid);
+    Q_INVOKABLE void toggleTagPreviewItem(int index);
+    Q_INVOKABLE void toggleTagPreviewGroup(const QString &groupKey);
+    Q_INVOKABLE void setPreviewGroupMode(const QString &mode);
+    Q_INVOKABLE void dismissIdentifyWarnings();
+    Q_INVOKABLE void selectAllTagPreviewItems(bool selected);
+    Q_INVOKABLE void focusTagPreviewItem(int index);
+    Q_INVOKABLE void toggleRenameFilesOnApply();
+    Q_INVOKABLE void openTrackFix(const QString &path);
+    Q_INVOKABLE void searchTrackManual(const QString &query);
+    Q_INVOKABLE void applyManualSearchResult(int resultIndex);
+    Q_INVOKABLE void saveManualTrackEdit(const QString &title, const QString &artist, const QString &album,
+                                           const QString &year, const QString &trackNum,
+                                           const QString &proposedFilename);
     Q_INVOKABLE void applyTags();
     Q_INVOKABLE void undoTags();
     Q_INVOKABLE void toggleSplitMode();
@@ -211,6 +291,7 @@ public:
     Q_INVOKABLE void toggleUsbLayout();
     Q_INVOKABLE void exportUsb(const QString &destDir);
     Q_INVOKABLE void loadConfig();
+    Q_INVOKABLE void discoverAiProviders();
     Q_INVOKABLE void saveConfig(const QVariantMap &values);
     Q_INVOKABLE void pickConfigSourceFolder();
     Q_INVOKABLE void shutdownProcesses();
@@ -223,7 +304,10 @@ private:
     void runCoreJson(const QStringList &args, std::function<void(const QJsonDocument &, const QString &)> onDone);
     void planDiscs();
     void planUsb();
-    void handleIdentifyResult(const QJsonDocument &doc, const QString &error);
+    void handleIdentifyResult(const QJsonDocument &doc, const QString &error, bool merge = false);
+    void startAiAssistProcess(const QStringList &args, int totalItems, const QString &initialStage);
+    void rebuildTagPreview();
+    bool writeFilteredPlanJson();
     void handleDownloadProgressEvent(const QJsonObject &obj);
     void trackProcess(QProcess *proc);
 
@@ -248,12 +332,37 @@ private:
     QString m_identifyReason;
     QStringList m_identifyWarnings;
     bool m_identifyActive = false;
+    int m_identifyCurrent = 0;
+    int m_identifyTotal = 0;
+    bool m_identifyPerTrackMode = false;
     bool m_applyTagsActive = false;
+    QByteArray m_identifyStderrBuf;
+    QStringList m_identifyStderrNonJson;
     QString m_taggingStage;
     QVariantList m_candidates;
     int m_focusedCandidateIndex = -1;
     QVariantList m_tagPreview;
+    QString m_previewGroupMode = QStringLiteral("album");
+    QVariantList m_groupedTagPreview;
+    QJsonArray m_filePlansJson;
+    QList<bool> m_filePlanSelected;
+    QJsonObject m_currentPlanMeta;
+    int m_focusedPreviewIndex = -1;
+    bool m_renameFilesOnApply = false;
     QStringList m_unmatchedFiles;
+    QStringList m_unmatchedFullPaths;
+    QVariantList m_unmatchedTrackRows;
+    QVariantList m_manualSearchResults;
+    QJsonArray m_manualSearchResultsJson;
+    bool m_manualSearchBusy = false;
+    QString m_activeFixPath;
+    QString m_activeFixFile;
+    QString m_activeFixTitle;
+    QString m_activeFixArtist;
+    QString m_activeFixAlbum;
+    QString m_activeFixYear;
+    QString m_activeFixTrackNum;
+    QString m_activeFixFilename;
     QStringList m_missingTracks;
     QString m_coverUrl;
     QString m_musicBrainzUrl;
@@ -302,5 +411,12 @@ private:
     bool m_configNormalizeAudio = false;
     bool m_configCdText = true;
     bool m_configVerifyAfterBurn = false;
+    bool m_configAiEnabled = false;
+    QString m_configAiProvider = QStringLiteral("none");
+    QString m_configAiBaseUrl;
+    QString m_configAiModel;
+    QString m_configAiApiKey;
+    QString m_configAiAcpCommand;
+    QVariantList m_discoveredAiProviders;
     QString m_configFeedback;
 };

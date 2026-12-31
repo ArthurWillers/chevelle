@@ -9,10 +9,11 @@ use lofty::tag::{ItemValue, Tag, TagItem};
 use serde::{Deserialize, Serialize};
 
 use crate::core::error::ChevelleError;
-use crate::core::metadata::canonical::AlbumTagPlan;
+use crate::core::metadata::canonical::{AlbumTagPlan, sanitize_filename_component};
 
 /// Snapshot of canonical audio tags on a file.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct TagSnapshot {
     pub title: Option<String>,
     pub artist: Option<String>,
@@ -59,11 +60,21 @@ impl TagSnapshot {
     }
 }
 
-/// Backup of original tags for undo support (files are never renamed or moved).
+/// Backup of original tags (and optional renamed destination) for atomic undo support.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TagBackupEntry {
     pub path: PathBuf,
     pub original_tags: TagSnapshot,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renamed_to: Option<PathBuf>,
+}
+
+/// Summary returned after applying tags (and optional file renames).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TagApplyResult {
+    pub backup_path: PathBuf,
+    pub applied_files: usize,
+    pub renamed_files: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -238,6 +249,38 @@ pub fn apply_album_plan_with_backup(
     cover_bytes: Option<&[u8]>,
     backup_dir: &Path,
 ) -> Result<PathBuf, ChevelleError> {
+    let res = apply_album_plan_with_options(
+        plan,
+        cover_bytes,
+        &std::collections::HashMap::new(),
+        backup_dir,
+        false,
+    )?;
+    Ok(res.backup_path)
+}
+
+/// Apply an `AlbumTagPlan` with optional per-release cover art (for `--per-track` mixed playlists),
+/// saving a JSON backup of original tags for atomic undo.
+pub fn apply_album_plan_with_covers(
+    plan: &AlbumTagPlan,
+    default_cover: Option<&[u8]>,
+    covers_by_release: &std::collections::HashMap<String, Vec<u8>>,
+    backup_dir: &Path,
+) -> Result<PathBuf, ChevelleError> {
+    let res =
+        apply_album_plan_with_options(plan, default_cover, covers_by_release, backup_dir, false)?;
+    Ok(res.backup_path)
+}
+
+/// Apply an `AlbumTagPlan` with per-file cover lookup (`cover_art_url` -> `release_mbid` -> `default_cover`)
+/// and optional safe file renaming (`proposed_filename`, collision-safe ` (2)` suffix).
+pub fn apply_album_plan_with_options(
+    plan: &AlbumTagPlan,
+    default_cover: Option<&[u8]>,
+    covers_by_key: &std::collections::HashMap<String, Vec<u8>>,
+    backup_dir: &Path,
+    rename_files: bool,
+) -> Result<TagApplyResult, ChevelleError> {
     std::fs::create_dir_all(backup_dir)?;
 
     let mut backup_entries = Vec::with_capacity(plan.file_plans.len());
@@ -246,6 +289,7 @@ pub fn apply_album_plan_with_backup(
         backup_entries.push(TagBackupEntry {
             path: fp.path.clone(),
             original_tags: current,
+            renamed_to: None,
         });
     }
 
@@ -254,25 +298,107 @@ pub fn apply_album_plan_with_backup(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
-    let backup = TagBackup {
-        created_unix: now,
-        release_mbid: plan.release_mbid.clone(),
-        entries: backup_entries,
+    let backup_id = if plan.release_mbid.is_empty() {
+        "mixed"
+    } else {
+        plan.release_mbid.as_str()
     };
 
-    let backup_path = backup_dir.join(format!("backup-{now}-{}.json", plan.release_mbid));
-    let json = serde_json::to_string_pretty(&backup)
-        .map_err(|e| ChevelleError::InvalidArgument(e.to_string()))?;
-    std::fs::write(&backup_path, json)?;
+    let backup_path = backup_dir.join(format!("backup-{now}-{backup_id}.json"));
+    let write_backup = |entries: &[TagBackupEntry]| -> Result<(), ChevelleError> {
+        let backup = TagBackup {
+            created_unix: now,
+            release_mbid: backup_id.to_string(),
+            entries: entries.to_vec(),
+        };
+        let json = serde_json::to_string_pretty(&backup)
+            .map_err(|e| ChevelleError::InvalidArgument(e.to_string()))?;
+        std::fs::write(&backup_path, json)?;
+        Ok(())
+    };
 
-    for fp in &plan.file_plans {
-        write_tag_snapshot(&fp.path, &fp.after, cover_bytes)?;
+    // Persist backup BEFORE mutating any file so undo is always available on partial failure.
+    write_backup(&backup_entries)?;
+
+    let mut renamed_files = 0usize;
+    for (idx, fp) in plan.file_plans.iter().enumerate() {
+        let per_file_cover = fp
+            .cover_art_url
+            .as_deref()
+            .and_then(|u| covers_by_key.get(u))
+            .or_else(|| {
+                fp.after
+                    .release_mbid
+                    .as_deref()
+                    .and_then(|mbid| covers_by_key.get(mbid))
+            })
+            .map(Vec::as_slice)
+            .or(default_cover);
+        write_tag_snapshot(&fp.path, &fp.after, per_file_cover)?;
+
+        if rename_files
+            && let Some(ref raw_name) = fp.proposed_filename
+            && let Some(dest) = resolve_safe_rename_target(&fp.path, raw_name)
+            && dest != fp.path
+        {
+            std::fs::rename(&fp.path, &dest)?;
+            backup_entries[idx].renamed_to = Some(dest);
+            renamed_files += 1;
+        }
     }
 
-    Ok(backup_path)
+    if renamed_files > 0 {
+        write_backup(&backup_entries)?;
+    }
+
+    Ok(TagApplyResult {
+        backup_path,
+        applied_files: plan.file_plans.len(),
+        renamed_files,
+    })
 }
 
-/// Restore original tags from a previously saved backup JSON file.
+fn resolve_safe_rename_target(original: &Path, raw_filename: &str) -> Option<PathBuf> {
+    let parent = original.parent()?;
+    // Enforce basename-only sanitization (never allow directories or traversal).
+    let base = Path::new(raw_filename).file_name()?.to_str()?;
+    let (stem_raw, ext_raw) = match base.rsplit_once('.') {
+        Some((s, e)) if !s.is_empty() && !e.is_empty() => (s, Some(e)),
+        _ => (base, None),
+    };
+    let clean_stem = sanitize_filename_component(stem_raw)?;
+    let ext = ext_raw
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()))
+        .or_else(|| {
+            original
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.trim().to_ascii_lowercase())
+        });
+
+    let candidate_name = match &ext {
+        Some(e) => format!("{clean_stem}.{e}"),
+        None => clean_stem.clone(),
+    };
+    let mut candidate = parent.join(&candidate_name);
+    if candidate == original {
+        return Some(candidate);
+    }
+
+    let mut suffix = 2u32;
+    while candidate.exists() && candidate != original {
+        let name = match &ext {
+            Some(e) => format!("{clean_stem} ({suffix}).{e}"),
+            None => format!("{clean_stem} ({suffix})"),
+        };
+        candidate = parent.join(name);
+        suffix += 1;
+    }
+    Some(candidate)
+}
+
+/// Restore original tags (and original filenames if renamed) from a previously saved backup JSON file.
 pub fn undo_tag_backup(backup_path: &Path) -> Result<usize, ChevelleError> {
     let raw = std::fs::read_to_string(backup_path)?;
     let backup: TagBackup = serde_json::from_str(&raw)
@@ -280,6 +406,12 @@ pub fn undo_tag_backup(backup_path: &Path) -> Result<usize, ChevelleError> {
 
     let mut restored = 0usize;
     for entry in &backup.entries {
+        if let Some(ref renamed) = entry.renamed_to
+            && renamed.exists()
+            && !entry.path.exists()
+        {
+            std::fs::rename(renamed, &entry.path)?;
+        }
         if entry.path.exists() {
             write_tag_snapshot(&entry.path, &entry.original_tags, None)?;
             restored += 1;

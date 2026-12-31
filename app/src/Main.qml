@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Controls.Material
+import QtQuick.Effects
 import QtQuick.Layouts
 
 ApplicationWindow {
@@ -21,12 +22,145 @@ ApplicationWindow {
     readonly property bool rightToLeft: Qt.application.layoutDirection === Qt.RightToLeft
     // Unified 5 sections matching the TUI: 0=Collection, 1=Tagging, 2=Discs, 3=Download, 4=Settings
     property int mode: 0
+    property int taggingTab: 0
     property bool showApiKey: false
-    readonly property bool typing: downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus || cfgSourceField.activeFocus || cfgDownloadField.activeFocus || cfgApiKeyField.activeFocus || cfgCookiesField.activeFocus || cfgDeviceField.activeFocus
+    property bool showAiApiKey: false
+    readonly property bool typing: downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus || cfgSourceField.activeFocus || cfgDownloadField.activeFocus || cfgApiKeyField.activeFocus || cfgCookiesField.activeFocus || cfgDeviceField.activeFocus || cfgAiBaseUrlField.activeFocus || cfgAiApiKeyField.activeFocus || trackFixSearchField.activeFocus || fixTitleField.activeFocus || fixArtistField.activeFocus || fixAlbumField.activeFocus || fixYearField.activeFocus || fixTrackNumField.activeFocus || fixFilenameField.activeFocus || trackFixPopup.opened
+
+    function openFixFor(path, suggestedQuery) {
+        backend.openTrackFix(path);
+        trackFixSearchField.text = suggestedQuery !== undefined && suggestedQuery !== ""
+                                   ? suggestedQuery
+                                   : (backend.activeFixArtist !== "" ? (backend.activeFixArtist + " " + backend.activeFixTitle) : backend.activeFixTitle);
+        fixTitleField.text = backend.activeFixTitle;
+        fixArtistField.text = backend.activeFixArtist;
+        fixAlbumField.text = backend.activeFixAlbum;
+        fixYearField.text = backend.activeFixYear;
+        fixTrackNumField.text = backend.activeFixTrackNum;
+        fixFilenameField.text = backend.activeFixFilename;
+        trackFixPopup.open();
+    }
+    readonly property var selectedAiProvider: {
+        var list = backend.discoveredAiProviders;
+        if (!list || list.length === 0)
+            return null;
+        var idx = cfgAiProviderCombo ? cfgAiProviderCombo.currentIndex : -1;
+        if (idx >= 0 && idx < list.length)
+            return list[idx];
+        for (var i = 0; i < list.length; ++i) {
+            if (list[i].id === backend.configAiProvider)
+                return list[i];
+        }
+        return list[0];
+    }
     readonly property color sidebarBg: theme.colors.dark_background || theme.background
     readonly property color surfaceBg: theme.colors.lighter_background || theme.background
     readonly property color borderCol: theme.colors.selection || theme.colors.muted || theme.foreground
     readonly property color mutedCol: theme.colors.dark_foreground || theme.colors.muted || theme.foreground
+    readonly property color hoverTint: Qt.tint(surfaceBg, Qt.alpha(theme.accent, 0.12))
+    readonly property color activeTint: Qt.tint(surfaceBg, Qt.alpha(theme.accent, 0.18))
+    readonly property int headerHeight: 68
+
+    component BulkIcon: Item {
+        id: bIcon
+        property string name: ""
+        property color iconColor: theme.foreground
+        property int size: 18
+        implicitWidth: size
+        implicitHeight: size
+
+        Image {
+            id: rawIcon
+            anchors.fill: parent
+            source: bIcon.name !== "" ? ("qrc:/icons/" + bIcon.name + ".svg") : ""
+            sourceSize: Qt.size(bIcon.size * 2, bIcon.size * 2)
+            fillMode: Image.PreserveAspectFit
+            visible: false
+        }
+
+        MultiEffect {
+            anchors.fill: rawIcon
+            source: rawIcon
+            colorization: 1.0
+            colorizationColor: bIcon.iconColor
+            visible: bIcon.name !== ""
+        }
+    }
+
+    component ActionButton: Button {
+        id: btn
+        property string iconName: ""
+        hoverEnabled: true
+        focusPolicy: Qt.NoFocus
+        leftInset: 0
+        rightInset: 0
+        topInset: 0
+        bottomInset: 0
+        leftPadding: 14
+        rightPadding: 14
+        topPadding: 5
+        bottomPadding: 5
+        implicitHeight: 34
+
+        HoverHandler {
+            cursorShape: btn.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor
+        }
+
+        background: Rectangle {
+            radius: Math.max(4, theme.radius)
+            color: {
+                if (!btn.enabled)
+                    return Qt.alpha(win.surfaceBg, 0.55)
+                if (btn.highlighted) {
+                    if (btn.down)
+                        return Qt.darker(theme.accent, 1.18)
+                    if (btn.hovered)
+                        return theme.light ? Qt.darker(theme.accent, 1.10) : Qt.lighter(theme.accent, 1.14)
+                    return theme.accent
+                }
+                if (btn.down)
+                    return Qt.tint(win.surfaceBg, Qt.alpha(theme.accent, 0.24))
+                if (btn.hovered)
+                    return Qt.tint(win.surfaceBg, Qt.alpha(theme.accent, 0.14))
+                return win.surfaceBg
+            }
+            border.width: 1
+            border.color: {
+                if (!btn.enabled)
+                    return Qt.alpha(win.borderCol, 0.45)
+                if (btn.highlighted)
+                    return btn.hovered
+                           ? (theme.light ? Qt.darker(theme.accent, 1.2) : Qt.lighter(theme.accent, 1.25))
+                           : theme.accent
+                return btn.hovered ? theme.accent : win.borderCol
+            }
+            Behavior on color { ColorAnimation { duration: 100 } }
+            Behavior on border.color { ColorAnimation { duration: 100 } }
+        }
+
+        contentItem: RowLayout {
+            readonly property color color: !btn.enabled
+                                           ? win.mutedCol
+                                           : (btn.highlighted ? theme.accentForeground : theme.foreground)
+            spacing: 6
+            Item { Layout.fillWidth: true }
+            BulkIcon {
+                visible: btn.iconName !== ""
+                name: btn.iconName
+                size: 16
+                iconColor: parent.color
+            }
+            Label {
+                text: btn.text
+                font: btn.font
+                color: parent.color
+                horizontalAlignment: Text.AlignHCenter
+                verticalAlignment: Text.AlignVCenter
+                elide: Text.ElideRight
+            }
+            Item { Layout.fillWidth: true }
+        }
+    }
 
     Component.onCompleted: {
         backend.refreshDrives()
@@ -70,7 +204,7 @@ ApplicationWindow {
                     // Discreet brand header with live Omarchy-themed logo tile
                     Item {
                         Layout.fillWidth: true
-                        Layout.preferredHeight: 72
+                        Layout.preferredHeight: win.headerHeight
 
                         RowLayout {
                             anchors.fill: parent
@@ -78,24 +212,14 @@ ApplicationWindow {
                             anchors.rightMargin: 14
                             spacing: 12
 
-                            Rectangle {
+                            Image {
                                 objectName: "sidebarLogoTile"
-                                Layout.preferredWidth: 44
-                                Layout.preferredHeight: 44
+                                Layout.preferredWidth: 64
+                                Layout.preferredHeight: 40
                                 Layout.alignment: Qt.AlignVCenter
-                                radius: Math.max(8, theme.radius)
-                                color: theme.colors.darker_background || theme.background
-                                border.color: theme.accent
-                                border.width: 2
-
-                                Image {
-                                    anchors.centerIn: parent
-                                    width: 38
-                                    height: 38
-                                    source: "qrc:/chevelle-logo.svg"
-                                    fillMode: Image.PreserveAspectFit
-                                    smooth: false
-                                }
+                                source: "qrc:/chevelle-logo.svg"
+                                fillMode: Image.PreserveAspectFit
+                                smooth: false
                             }
 
                             ColumnLayout {
@@ -126,11 +250,11 @@ ApplicationWindow {
 
                         Repeater {
                             model: [
-                                { idx: 0, key: "1", icon: "▤", label: qsTr("Collection") },
-                                { idx: 1, key: "2", icon: "◈", label: qsTr("Tagging") },
-                                { idx: 2, key: "3", icon: "◎", label: qsTr("Discs") },
-                                { idx: 3, key: "4", icon: "↓", label: qsTr("Download") },
-                                { idx: 4, key: "5", icon: "⚙", label: qsTr("Settings") }
+                                { idx: 0, key: "1", icon: "collection", label: qsTr("Collection") },
+                                { idx: 1, key: "2", icon: "tagging", label: qsTr("Tagging") },
+                                { idx: 2, key: "3", icon: "discs", label: qsTr("Discs") },
+                                { idx: 3, key: "4", icon: "download", label: qsTr("Download") },
+                                { idx: 4, key: "5", icon: "settings", label: qsTr("Settings") }
                             ]
                             delegate: Rectangle {
                                 id: navItem
@@ -140,7 +264,11 @@ ApplicationWindow {
                                 Layout.fillWidth: true
                                 Layout.preferredHeight: 38
                                 radius: Math.min(6, Math.max(4, theme.radius))
-                                color: active ? theme.colors.selection : (navHover.hovered ? win.surfaceBg : "transparent")
+                                color: active ? win.activeTint : (navHover.hovered ? win.hoverTint : "transparent")
+                                border.color: active ? Qt.alpha(theme.accent, 0.45) : (navHover.hovered ? win.borderCol : "transparent")
+                                border.width: 1
+                                Behavior on color { ColorAnimation { duration: 100 } }
+                                Behavior on border.color { ColorAnimation { duration: 100 } }
 
                                 Rectangle {
                                     visible: navItem.active
@@ -159,22 +287,22 @@ ApplicationWindow {
                                     anchors.rightMargin: 12
                                     spacing: 10
 
-                                    Label {
-                                        text: navItem.modelData.icon
-                                        font.pixelSize: 14
-                                        color: navItem.active ? theme.accent : win.mutedCol
+                                    BulkIcon {
+                                        name: navItem.modelData.icon
+                                        size: 18
+                                        iconColor: (navItem.active || navHover.hovered) ? theme.accent : win.mutedCol
                                     }
                                     Label {
                                         Layout.fillWidth: true
                                         text: navItem.modelData.label
                                         font.pixelSize: 13
                                         font.bold: navItem.active
-                                        color: navItem.active ? theme.foreground : win.mutedCol
+                                        color: (navItem.active || navHover.hovered) ? theme.foreground : win.mutedCol
                                     }
                                     Label {
                                         text: navItem.modelData.key
                                         font.pixelSize: 11
-                                        color: navItem.active ? theme.accent : win.mutedCol
+                                        color: (navItem.active || navHover.hovered) ? theme.accent : win.mutedCol
                                     }
                                 }
 
@@ -243,7 +371,7 @@ ApplicationWindow {
                 // Clean top header bar with contextual primary action
                 Rectangle {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 60
+                    Layout.preferredHeight: win.headerHeight
                     color: theme.background
 
                     RowLayout {
@@ -278,70 +406,77 @@ ApplicationWindow {
                             }
                         }
 
-                        Button {
+                        ActionButton {
                             id: openButton
                             objectName: "openButton"
+                            iconName: "folder-open"
                             visible: win.mode === 0
                             text: qsTr("Open Folder")
                             highlighted: true
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
                             onClicked: backend.pickCollectionFolder()
-                            contentItem: Label {
-                                text: openButton.text
-                                font: openButton.font
-                                color: theme.accentForeground
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
-                            }
                         }
 
-                        Button {
+                        ActionButton {
+                            id: useAiButton
+                            objectName: "useAiButton"
+                            iconName: "ai"
+                            visible: win.mode === 1 && backend.canUseAiAssist
+                            text: qsTr("Use AI")
+                            enabled: !backend.busy
+                            onClicked: backend.runAiAssist()
+                        }
+
+                        ActionButton {
+                            id: verifyAiButton
+                            objectName: "verifyAiButton"
+                            iconName: "ai"
+                            visible: win.mode === 1 && backend.canVerifyWithAi
+                            text: qsTr("Verify with AI")
+                            enabled: !backend.busy
+                            onClicked: backend.verifyMatchesWithAi()
+                        }
+
+                        ActionButton {
+                            id: identifyPerTrackButton
+                            objectName: "identifyPerTrackButton"
+                            visible: win.mode === 1
+                            text: qsTr("Identify Each Track")
+                            enabled: backend.folderPath !== "" && !backend.busy
+                            onClicked: backend.identifyPerTrack()
+                        }
+
+                        ActionButton {
                             id: identifyButton
                             objectName: "identifyButton"
+                            iconName: "tagging"
                             visible: win.mode === 1
                             text: qsTr("Identify")
                             highlighted: true
                             enabled: backend.folderPath !== "" && !backend.busy
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
                             onClicked: backend.identifyCollection()
-                            contentItem: Label {
-                                text: identifyButton.text
-                                font: identifyButton.font
-                                color: identifyButton.enabled ? theme.accentForeground : win.mutedCol
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
-                            }
                         }
 
-                        Button {
+                        ActionButton {
                             objectName: "targetMediaButton"
                             visible: win.mode === 2
                             text: backend.targetMedia === "cd" ? qsTr("Target: Audio CD") : qsTr("Target: USB Pendrive")
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
                             onClicked: backend.toggleTargetMedia()
                         }
 
-                        Button {
+                        ActionButton {
                             objectName: "modeButton"
                             visible: win.mode === 2 && backend.targetMedia === "cd"
                             text: qsTr("Switch Split Mode")
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
                             onClicked: backend.toggleSplitMode()
                         }
 
-                        Button {
+                        ActionButton {
                             id: saveSettingsButton
                             objectName: "saveSettingsButton"
                             visible: win.mode === 4
                             text: qsTr("Save Settings")
                             highlighted: true
                             enabled: !backend.busy
-                            Material.roundedScale: theme.radius
-                            focusPolicy: Qt.NoFocus
                             onClicked: backend.saveConfig({
                                 source_path: cfgSourceField.text,
                                 download_dir: cfgDownloadField.text,
@@ -357,15 +492,16 @@ ApplicationWindow {
                                 normalize_audio: cfgNormCheck.checked,
                                 cd_text: cfgCdTextCheck.checked,
                                 verify_after_burn: cfgVerifyCheck.checked,
-                                split_mode: cfgSplitCombo.currentIndex === 1 ? "fill-gaps" : "sequential"
+                                split_mode: cfgSplitCombo.currentIndex === 1 ? "fill-gaps" : "sequential",
+                                ai_enabled: cfgAiEnabledCheck.checked,
+                                ai_provider: win.selectedAiProvider ? win.selectedAiProvider.id : backend.configAiProvider,
+                                ai_base_url: cfgAiBaseUrlField.text,
+                                ai_model: (win.selectedAiProvider && win.selectedAiProvider.models && cfgAiModelCombo.currentIndex >= 0 && cfgAiModelCombo.currentIndex < win.selectedAiProvider.models.length)
+                                          ? win.selectedAiProvider.models[cfgAiModelCombo.currentIndex].id
+                                          : backend.configAiModel,
+                                ai_api_key: cfgAiApiKeyField.text,
+                                ai_acp_command: ""
                             })
-                            contentItem: Label {
-                                text: saveSettingsButton.text
-                                font: saveSettingsButton.font
-                                color: saveSettingsButton.enabled ? theme.accentForeground : win.mutedCol
-                                horizontalAlignment: Text.AlignHCenter
-                                verticalAlignment: Text.AlignVCenter
-                            }
                         }
                     }
                 }
@@ -429,7 +565,8 @@ ApplicationWindow {
                                                 required property var modelData
                                                 width: ListView.view.width
                                                 height: 44
-                                                color: rowHover.hovered ? theme.colors.selection : "transparent"
+                                                color: rowHover.hovered ? win.hoverTint : "transparent"
+                                                Behavior on color { ColorAnimation { duration: 90 } }
 
                                                 RowLayout {
                                                     anchors.fill: parent
@@ -592,13 +729,12 @@ ApplicationWindow {
                                         wrapMode: Text.Wrap
                                     }
 
-                                    Button {
+                                    ActionButton {
                                         objectName: "openMusicBrainzButton"
+                                        iconName: "external-link"
                                         Layout.fillWidth: true
                                         visible: backend.activeMusicBrainzUrl !== ""
                                         text: qsTr("Open on MusicBrainz")
-                                        Material.roundedScale: theme.radius
-                                        focusPolicy: Qt.NoFocus
                                         onClicked: Qt.openUrlExternally(backend.activeMusicBrainzUrl)
                                     }
 
@@ -620,34 +756,128 @@ ApplicationWindow {
                                         font.bold: true
                                     }
 
-                                    Item { Layout.fillHeight: true }
-
-                                    Button {
-                                        id: applyButton
-                                        objectName: "applyButton"
+                                    // Compact focused-track Before -> After summary (Picard-style inspector)
+                                    Rectangle {
+                                        id: focusedTrackCard
+                                        objectName: "focusedTrackCard"
                                         Layout.fillWidth: true
-                                        text: qsTr("Apply Tags")
-                                        highlighted: true
-                                        enabled: backend.canApplyTags && !backend.busy
-                                        Material.roundedScale: theme.radius
-                                        focusPolicy: Qt.NoFocus
-                                        onClicked: backend.applyTags()
-                                        contentItem: Label {
-                                            text: applyButton.text
-                                            font: applyButton.font
-                                            color: applyButton.enabled ? theme.accentForeground : win.mutedCol
-                                            horizontalAlignment: Text.AlignHCenter
-                                            verticalAlignment: Text.AlignVCenter
+                                        readonly property var ft: backend.focusedPreviewTrack
+                                        visible: (ft.path || "") !== "" && !(backend.identifyDecision === "ambiguous" && backend.candidates.length > 0)
+                                        implicitHeight: ftCol.implicitHeight + 16
+                                        radius: Math.max(4, theme.radius)
+                                        color: theme.background
+                                        border.color: win.borderCol
+                                        border.width: 1
+
+                                        ColumnLayout {
+                                            id: ftCol
+                                            anchors.fill: parent
+                                            anchors.margins: 8
+                                            spacing: 4
+
+                                            RowLayout {
+                                                Layout.fillWidth: true
+                                                spacing: 6
+
+                                                Label {
+                                                    Layout.fillWidth: true
+                                                    text: qsTr("Selected Track")
+                                                    font.pixelSize: 10
+                                                    font.bold: true
+                                                    color: win.mutedCol
+                                                }
+
+                                                Rectangle {
+                                                    readonly property string badge: focusedTrackCard.ft.sourceBadge || ""
+                                                    visible: badge !== ""
+                                                    radius: 3
+                                                    implicitHeight: 19
+                                                    implicitWidth: ftBadgeLbl.implicitWidth + 12
+                                                    color: (badge === "AI" || badge === "Manual") ? win.activeTint : win.surfaceBg
+                                                    border.color: (badge === "AI" || badge === "Manual") ? theme.accent : win.borderCol
+                                                    border.width: 1
+
+                                                    Label {
+                                                        id: ftBadgeLbl
+                                                        anchors.centerIn: parent
+                                                        text: parent.badge
+                                                        font.pixelSize: 9
+                                                        font.bold: true
+                                                        color: (parent.badge === "AI" || parent.badge === "Manual") ? theme.accent : win.mutedCol
+                                                    }
+                                                }
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: (focusedTrackCard.ft.afterTitle || focusedTrackCard.ft.file || "")
+                                                font.pixelSize: 12
+                                                font.bold: true
+                                                color: theme.foreground
+                                                wrapMode: Text.Wrap
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                text: ((focusedTrackCard.ft.beforeTitle || "") !== "" ? focusedTrackCard.ft.beforeTitle : "-")
+                                                      + " -> " + (focusedTrackCard.ft.afterTitle || "")
+                                                font.pixelSize: 11
+                                                color: win.mutedCol
+                                                wrapMode: Text.Wrap
+                                            }
+
+                                            Label {
+                                                Layout.fillWidth: true
+                                                visible: (focusedTrackCard.ft.afterAlbum || "") !== ""
+                                                text: (focusedTrackCard.ft.afterAlbum || "")
+                                                      + ((focusedTrackCard.ft.afterYear || "") !== "" ? " (" + focusedTrackCard.ft.afterYear + ")" : "")
+                                                font.pixelSize: 11
+                                                color: win.mutedCol
+                                                elide: Text.ElideRight
+                                            }
+
+                                            ActionButton {
+                                                Layout.fillWidth: true
+                                                implicitHeight: 28
+                                                topPadding: 4
+                                                bottomPadding: 4
+                                                text: qsTr("Fix")
+                                                onClicked: win.openFixFor(focusedTrackCard.ft.path || "",
+                                                                          (focusedTrackCard.ft.afterArtist || "") + " " + (focusedTrackCard.ft.afterTitle || ""))
+                                            }
                                         }
                                     }
 
-                                    Button {
+                                    Item { Layout.fillHeight: true }
+
+                                    CheckBox {
+                                        objectName: "renameFilesCheck"
+                                        Layout.fillWidth: true
+                                        text: qsTr("Rename files (Artist - Title)")
+                                        checked: backend.renameFilesOnApply
+                                        enabled: !backend.busy
+                                        focusPolicy: Qt.NoFocus
+                                        onToggled: backend.toggleRenameFilesOnApply()
+                                        HoverHandler { cursorShape: parent.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                    }
+
+                                    ActionButton {
+                                        id: applyButton
+                                        objectName: "applyButton"
+                                        Layout.fillWidth: true
+                                        text: backend.tagPreviewSelectedCount > 0
+                                              ? qsTr("Apply Tags (%1)").arg(backend.tagPreviewSelectedCount)
+                                              : qsTr("Apply Tags")
+                                        highlighted: true
+                                        enabled: backend.canApplyTags && !backend.busy
+                                        onClicked: backend.applyTags()
+                                    }
+
+                                    ActionButton {
                                         objectName: "undoButton"
                                         Layout.fillWidth: true
                                         text: qsTr("Undo Last Tagging")
                                         enabled: backend.canUndoTags && !backend.busy
-                                        Material.roundedScale: theme.radius
-                                        focusPolicy: Qt.NoFocus
                                         onClicked: backend.undoTags()
                                     }
                                 }
@@ -686,12 +916,51 @@ ApplicationWindow {
 
                                         ProgressBar {
                                             Layout.fillWidth: true
-                                            indeterminate: true
+                                            indeterminate: backend.identifyTotal <= 0 || backend.applyTagsActive
+                                            from: 0
+                                            to: Math.max(1, backend.identifyTotal)
+                                            value: backend.identifyCurrent
                                         }
                                     }
                                 }
 
-                                // Visible warnings & decision reason banner (e.g. missing fpcalc / invalid acoustid_api_key)
+                                // Mixed playlist hint when single-album mode leaves >50% unmatched
+                                Rectangle {
+                                    objectName: "mixedPlaylistBanner"
+                                    Layout.fillWidth: true
+                                    visible: backend.isMixedPlaylistHint
+                                    implicitHeight: mixedRow.implicitHeight + 20
+                                    radius: Math.max(4, theme.radius)
+                                    color: win.hoverTint
+                                    border.color: theme.accent
+                                    border.width: 1
+
+                                    RowLayout {
+                                        id: mixedRow
+                                        anchors.fill: parent
+                                        anchors.margins: 10
+                                        spacing: 12
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            text: qsTr("Most files (%1 unmatched) don't belong to this single album — try per-track identification for mixed playlists.")
+                                                  .arg(backend.unmatchedFiles.length)
+                                            font.pixelSize: 12
+                                            color: theme.foreground
+                                            wrapMode: Text.Wrap
+                                        }
+
+                                        ActionButton {
+                                            objectName: "mixedPlaylistActionButton"
+                                            text: qsTr("Identify Each Track (Mixed Playlist)")
+                                            highlighted: true
+                                            enabled: !backend.busy
+                                            onClicked: backend.identifyPerTrack()
+                                        }
+                                    }
+                                }
+
+                                // Visible warnings & decision reason banner (bounded height + scroll + wrap so it never clips or crushes preview)
                                 Rectangle {
                                     objectName: "identifyBanner"
                                     Layout.fillWidth: true
@@ -701,6 +970,7 @@ ApplicationWindow {
                                     color: win.surfaceBg
                                     border.color: theme.colors.yellow || theme.accent
                                     border.width: 1
+                                    clip: true
 
                                     ColumnLayout {
                                         id: bannerCol
@@ -718,25 +988,54 @@ ApplicationWindow {
                                             wrapMode: Text.Wrap
                                         }
 
-                                        Repeater {
-                                            model: backend.identifyWarnings
-                                            delegate: Label {
-                                                required property string modelData
-                                                Layout.fillWidth: true
-                                                text: "• " + modelData
-                                                font.pixelSize: 11
-                                                color: win.mutedCol
-                                                wrapMode: Text.Wrap
+                                        Flickable {
+                                            id: warningsFlick
+                                            Layout.fillWidth: true
+                                            visible: backend.identifyWarnings.length > 0
+                                            Layout.preferredHeight: Math.min(warningsCol.implicitHeight, 110)
+                                            contentWidth: width
+                                            contentHeight: warningsCol.implicitHeight
+                                            clip: true
+                                            boundsBehavior: Flickable.StopAtBounds
+                                            ScrollBar.vertical: ScrollBar { policy: warningsCol.implicitHeight > 110 ? ScrollBar.AlwaysOn : ScrollBar.AsNeeded }
+
+                                            Column {
+                                                id: warningsCol
+                                                width: warningsFlick.width - 14
+                                                spacing: 4
+
+                                                Repeater {
+                                                    model: backend.identifyWarnings
+                                                    delegate: Label {
+                                                        required property string modelData
+                                                        width: warningsCol.width
+                                                        text: "• " + modelData
+                                                        font.pixelSize: 11
+                                                        color: win.mutedCol
+                                                        wrapMode: Text.Wrap
+                                                    }
+                                                }
                                             }
                                         }
 
-                                        Button {
-                                            objectName: "openSettingsFromTaggingButton"
-                                            visible: !backend.hasAcoustIdKey || backend.identifyWarnings.length > 0
-                                            text: qsTr("Open Settings")
-                                            Material.roundedScale: theme.radius
-                                            focusPolicy: Qt.NoFocus
-                                            onClicked: { win.mode = 4; backend.loadConfig() }
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 8
+
+                                            ActionButton {
+                                                objectName: "openSettingsFromTaggingButton"
+                                                visible: !backend.hasAcoustIdKey || backend.identifyWarnings.length > 0
+                                                text: qsTr("Open Settings")
+                                                onClicked: { win.mode = 4; backend.loadConfig() }
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+
+                                            ActionButton {
+                                                objectName: "dismissWarningsButton"
+                                                text: qsTr("Dismiss")
+                                                onClicked: backend.dismissIdentifyWarnings()
+                                            }
                                         }
                                     }
                                 }
@@ -785,11 +1084,18 @@ ApplicationWindow {
                                             width: ListView.view.width - 6
                                             implicitHeight: candCol.implicitHeight + 20
                                             radius: Math.max(4, theme.radius)
-                                            color: isFocused ? Qt.tint(win.surfaceBg, Qt.alpha(theme.accent, 0.14)) : win.surfaceBg
-                                            border.color: isFocused ? theme.accent : win.borderCol
+                                            color: isFocused
+                                                   ? win.activeTint
+                                                   : (candMouse.containsMouse ? win.hoverTint : win.surfaceBg)
+                                            border.color: isFocused
+                                                          ? theme.accent
+                                                          : (candMouse.containsMouse ? Qt.alpha(theme.accent, 0.65) : win.borderCol)
                                             border.width: isFocused ? 1.5 : 1
+                                            Behavior on color { ColorAnimation { duration: 100 } }
+                                            Behavior on border.color { ColorAnimation { duration: 100 } }
 
                                             MouseArea {
+                                                id: candMouse
                                                 anchors.fill: parent
                                                 hoverEnabled: true
                                                 cursorShape: Qt.PointingHandCursor
@@ -857,29 +1163,18 @@ ApplicationWindow {
                                                     Layout.alignment: Qt.AlignVCenter
                                                     spacing: 6
 
-                                                    Button {
+                                                    ActionButton {
                                                         visible: modelData.musicbrainzUrl !== ""
                                                         text: qsTr("MusicBrainz ↗")
-                                                        Material.roundedScale: theme.radius
-                                                        focusPolicy: Qt.NoFocus
                                                         onClicked: Qt.openUrlExternally(modelData.musicbrainzUrl)
                                                     }
 
-                                                    Button {
+                                                    ActionButton {
                                                         id: candSelectBtn
                                                         text: qsTr("Select")
                                                         highlighted: isFocused
                                                         enabled: !backend.busy
-                                                        Material.roundedScale: theme.radius
-                                                        focusPolicy: Qt.NoFocus
                                                         onClicked: backend.chooseCandidate(modelData.releaseMbid)
-                                                        contentItem: Label {
-                                                            text: candSelectBtn.text
-                                                            font: candSelectBtn.font
-                                                            color: candSelectBtn.highlighted ? theme.accentForeground : theme.foreground
-                                                            horizontalAlignment: Text.AlignHCenter
-                                                            verticalAlignment: Text.AlignVCenter
-                                                        }
                                                     }
                                                 }
                                             }
@@ -901,15 +1196,120 @@ ApplicationWindow {
                                         anchors.fill: parent
                                         spacing: 0
 
-                                        Label {
+                                        RowLayout {
                                             Layout.fillWidth: true
-                                            padding: 12
-                                            text: qsTr("Before / After Preview")
-                                            font.pixelSize: 12
-                                            font.bold: true
-                                            color: win.mutedCol
+                                            Layout.preferredHeight: 46
+                                            Layout.leftMargin: 12
+                                            Layout.rightMargin: 12
+                                            spacing: 8
+
+                                            Label {
+                                                text: qsTr("Before / After Preview")
+                                                font.pixelSize: 12
+                                                font.bold: true
+                                                color: win.mutedCol
+                                            }
+
+                                            ActionButton {
+                                                objectName: "matchedTabButton"
+                                                Layout.alignment: Qt.AlignVCenter
+                                                text: qsTr("Matched (%1)").arg(backend.tagPreview.length)
+                                                highlighted: win.taggingTab === 0
+                                                implicitHeight: 30
+                                                topPadding: 4
+                                                bottomPadding: 4
+                                                leftPadding: 10
+                                                rightPadding: 10
+                                                onClicked: win.taggingTab = 0
+                                            }
+
+                                            ActionButton {
+                                                objectName: "unmatchedTabButton"
+                                                Layout.alignment: Qt.AlignVCenter
+                                                text: qsTr("Unmatched (%1)").arg(backend.unmatchedTrackRows.length)
+                                                highlighted: win.taggingTab === 1
+                                                implicitHeight: 30
+                                                topPadding: 4
+                                                bottomPadding: 4
+                                                leftPadding: 10
+                                                rightPadding: 10
+                                                onClicked: win.taggingTab = 1
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+
+                                            ActionButton {
+                                                objectName: "selectAllTagPreviewButton"
+                                                Layout.alignment: Qt.AlignVCenter
+                                                visible: win.taggingTab === 0 && backend.tagPreview.length > 0
+                                                text: backend.allTagPreviewSelected ? qsTr("Deselect All") : qsTr("Select All")
+                                                implicitHeight: 30
+                                                topPadding: 4
+                                                bottomPadding: 4
+                                                leftPadding: 10
+                                                rightPadding: 10
+                                                onClicked: backend.selectAllTagPreviewItems(!backend.allTagPreviewSelected)
+                                            }
                                         }
                                         Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.borderCol; opacity: 0.6 }
+
+                                        // Picard-inspired grouping mode pills
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 42
+                                            Layout.leftMargin: 12
+                                            Layout.rightMargin: 12
+                                            visible: win.taggingTab === 0 && backend.tagPreview.length > 0
+                                            spacing: 8
+
+                                            ActionButton {
+                                                objectName: "groupByAlbumButton"
+                                                Layout.alignment: Qt.AlignVCenter
+                                                text: qsTr("By Album")
+                                                highlighted: backend.previewGroupMode === "album"
+                                                implicitHeight: 28
+                                                topPadding: 4
+                                                bottomPadding: 4
+                                                leftPadding: 12
+                                                rightPadding: 12
+                                                onClicked: backend.setPreviewGroupMode("album")
+                                            }
+
+                                            ActionButton {
+                                                objectName: "groupByArtistButton"
+                                                Layout.alignment: Qt.AlignVCenter
+                                                text: qsTr("By Artist")
+                                                highlighted: backend.previewGroupMode === "artist"
+                                                implicitHeight: 28
+                                                topPadding: 4
+                                                bottomPadding: 4
+                                                leftPadding: 12
+                                                rightPadding: 12
+                                                onClicked: backend.setPreviewGroupMode("artist")
+                                            }
+
+                                            ActionButton {
+                                                objectName: "groupFlatButton"
+                                                Layout.alignment: Qt.AlignVCenter
+                                                text: qsTr("Flat")
+                                                highlighted: backend.previewGroupMode === "flat"
+                                                implicitHeight: 28
+                                                topPadding: 4
+                                                bottomPadding: 4
+                                                leftPadding: 12
+                                                rightPadding: 12
+                                                onClicked: backend.setPreviewGroupMode("flat")
+                                            }
+
+                                            Item { Layout.fillWidth: true }
+                                        }
+                                        Rectangle {
+                                            Layout.fillWidth: true
+                                            Layout.preferredHeight: 1
+                                            color: win.borderCol
+                                            opacity: 0.45
+                                            visible: win.taggingTab === 0 && backend.tagPreview.length > 0
+                                        }
 
                                         Item {
                                             Layout.fillWidth: true
@@ -919,32 +1319,282 @@ ApplicationWindow {
                                                 id: previewList
                                                 objectName: "previewList"
                                                 anchors.fill: parent
+                                                visible: win.taggingTab === 0
                                                 clip: true
-                                                model: backend.tagPreview
+                                                model: backend.groupedTagPreview
+                                                ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                                                delegate: Item {
+                                                    id: previewItemRoot
+                                                    required property var modelData
+                                                    required property int index
+                                                    readonly property bool isHeader: Boolean(modelData.isGroupHeader)
+                                                    readonly property bool isFocused: !isHeader && backend.focusedPreviewIndex === modelData.index
+                                                    width: ListView.view.width
+                                                    implicitHeight: isHeader ? 56 : (previewRowLayout.implicitHeight + 14)
+
+                                                    // Group header row (Album or Artist) with checkbox + 38x38 cover thumbnail
+                                                    Rectangle {
+                                                        visible: previewItemRoot.isHeader
+                                                        anchors.fill: parent
+                                                        color: grpHover.hovered ? win.hoverTint : theme.background
+                                                        Behavior on color { ColorAnimation { duration: 90 } }
+                                                        HoverHandler { id: grpHover }
+
+                                                        MouseArea {
+                                                            anchors.fill: parent
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: backend.toggleTagPreviewGroup(previewItemRoot.modelData.groupKey || "")
+                                                        }
+
+                                                        RowLayout {
+                                                            anchors.fill: parent
+                                                            anchors.leftMargin: 10
+                                                            anchors.rightMargin: 12
+                                                            spacing: 10
+
+                                                            CheckBox {
+                                                                checked: Boolean(previewItemRoot.modelData.groupAllSelected)
+                                                                enabled: !backend.busy
+                                                                focusPolicy: Qt.NoFocus
+                                                                onToggled: backend.toggleTagPreviewGroup(previewItemRoot.modelData.groupKey || "")
+                                                                HoverHandler { cursorShape: parent.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                                            }
+
+                                                            Rectangle {
+                                                                Layout.preferredWidth: 38
+                                                                Layout.preferredHeight: 38
+                                                                radius: 4
+                                                                color: win.surfaceBg
+                                                                border.color: win.borderCol
+                                                                border.width: 1
+                                                                clip: true
+
+                                                                Image {
+                                                                    id: grpCoverImg
+                                                                    anchors.fill: parent
+                                                                    asynchronous: true
+                                                                    cache: true
+                                                                    fillMode: Image.PreserveAspectCrop
+                                                                    source: previewItemRoot.modelData.groupCoverUrl || ""
+                                                                    visible: (previewItemRoot.modelData.groupCoverUrl || "") !== "" && status === Image.Ready
+                                                                }
+
+                                                                Label {
+                                                                    anchors.centerIn: parent
+                                                                    visible: !grpCoverImg.visible
+                                                                    text: "--"
+                                                                    font.family: "monospace"
+                                                                    font.pixelSize: 10
+                                                                    color: win.mutedCol
+                                                                }
+                                                            }
+
+                                                            ColumnLayout {
+                                                                Layout.fillWidth: true
+                                                                spacing: 1
+
+                                                                Label {
+                                                                    Layout.fillWidth: true
+                                                                    text: previewItemRoot.modelData.groupTitle || ""
+                                                                    font.pixelSize: 13
+                                                                    font.bold: true
+                                                                    color: theme.foreground
+                                                                    elide: Text.ElideRight
+                                                                }
+
+                                                                Label {
+                                                                    Layout.fillWidth: true
+                                                                    text: previewItemRoot.modelData.groupSubtitle || ""
+                                                                    font.pixelSize: 11
+                                                                    color: win.mutedCol
+                                                                    elide: Text.ElideRight
+                                                                }
+                                                            }
+
+                                                            Label {
+                                                                text: (previewItemRoot.modelData.groupSelectedCount || 0) + "/" + (previewItemRoot.modelData.groupCount || 0)
+                                                                font.family: "monospace"
+                                                                font.pixelSize: 11
+                                                                font.bold: true
+                                                                color: win.mutedCol
+                                                            }
+                                                        }
+                                                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.borderCol; opacity: 0.65 }
+                                                    }
+
+                                                    // Track row (indented when inside Album/Artist group)
+                                                    Rectangle {
+                                                        visible: !previewItemRoot.isHeader
+                                                        anchors.fill: parent
+                                                        color: previewItemRoot.isFocused
+                                                               ? win.activeTint
+                                                               : (pvHover.hovered ? win.hoverTint : "transparent")
+                                                        Behavior on color { ColorAnimation { duration: 90 } }
+
+                                                        MouseArea {
+                                                            anchors.fill: parent
+                                                            cursorShape: Qt.PointingHandCursor
+                                                            onClicked: backend.focusTagPreviewItem(previewItemRoot.modelData.index)
+                                                        }
+                                                        HoverHandler { id: pvHover }
+
+                                                        RowLayout {
+                                                            id: previewRowLayout
+                                                            anchors.left: parent.left
+                                                            anchors.right: parent.right
+                                                            anchors.verticalCenter: parent.verticalCenter
+                                                            anchors.leftMargin: previewItemRoot.modelData.indented ? 30 : 10
+                                                            anchors.rightMargin: 12
+                                                            spacing: 8
+
+                                                            CheckBox {
+                                                                checked: Boolean(previewItemRoot.modelData.selected)
+                                                                enabled: !backend.busy
+                                                                focusPolicy: Qt.NoFocus
+                                                                onToggled: backend.toggleTagPreviewItem(previewItemRoot.modelData.index)
+                                                                HoverHandler { cursorShape: parent.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
+                                                            }
+
+                                                            Rectangle {
+                                                                Layout.preferredWidth: 32
+                                                                Layout.preferredHeight: 32
+                                                                visible: backend.previewGroupMode !== "album"
+                                                                radius: 4
+                                                                color: theme.background
+                                                                border.color: win.borderCol
+                                                                border.width: 1
+                                                                clip: true
+
+                                                                Image {
+                                                                    id: trkCoverImg
+                                                                    anchors.fill: parent
+                                                                    asynchronous: true
+                                                                    cache: true
+                                                                    fillMode: Image.PreserveAspectCrop
+                                                                    source: previewItemRoot.modelData.coverUrl || ""
+                                                                    visible: (previewItemRoot.modelData.coverUrl || "") !== "" && status === Image.Ready
+                                                                }
+
+                                                                Label {
+                                                                    anchors.centerIn: parent
+                                                                    visible: !trkCoverImg.visible
+                                                                    text: "--"
+                                                                    font.family: "monospace"
+                                                                    font.pixelSize: 9
+                                                                    color: win.mutedCol
+                                                                }
+                                                            }
+
+                                                            ColumnLayout {
+                                                                Layout.fillWidth: true
+                                                                spacing: 2
+
+                                                                RowLayout {
+                                                                    Layout.fillWidth: true
+                                                                    spacing: 6
+
+                                                                    Label {
+                                                                        Layout.fillWidth: true
+                                                                        text: (previewItemRoot.modelData.trackNum || "") + "  " + (previewItemRoot.modelData.file || "")
+                                                                              + (previewItemRoot.modelData.matchedBy === "ai_suggestion" ? "  " + qsTr("[AI suggestion — review before applying]") : "")
+                                                                        font.bold: true
+                                                                        color: previewItemRoot.modelData.matchedBy === "ai_suggestion" ? theme.accent : theme.foreground
+                                                                        elide: Text.ElideRight
+                                                                    }
+
+                                                                    Rectangle {
+                                                                        readonly property string badge: previewItemRoot.modelData.sourceBadge || ""
+                                                                        visible: badge !== ""
+                                                                        radius: 3
+                                                                        implicitHeight: 19
+                                                                        implicitWidth: badgeLbl.implicitWidth + 12
+                                                                        color: (badge === "AI" || badge === "Manual") ? win.activeTint : theme.background
+                                                                        border.color: (badge === "AI" || badge === "Manual") ? theme.accent : win.borderCol
+                                                                        border.width: 1
+
+                                                                        Label {
+                                                                            id: badgeLbl
+                                                                            anchors.centerIn: parent
+                                                                            text: parent.badge
+                                                                            font.family: "monospace"
+                                                                            font.pixelSize: 9
+                                                                            font.bold: true
+                                                                            color: (parent.badge === "AI" || parent.badge === "Manual") ? theme.accent : win.mutedCol
+                                                                        }
+                                                                    }
+                                                                }
+
+                                                                Label {
+                                                                    Layout.fillWidth: true
+                                                                    text: ((previewItemRoot.modelData.beforeTitle || "") !== "" ? previewItemRoot.modelData.beforeTitle : "-")
+                                                                          + " -> " + (previewItemRoot.modelData.afterTitle || "")
+                                                                          + (backend.previewGroupMode !== "album" && (previewItemRoot.modelData.afterAlbum || "") !== ""
+                                                                             ? "  [" + previewItemRoot.modelData.afterAlbum + ((previewItemRoot.modelData.afterYear || "") !== "" ? ", " + previewItemRoot.modelData.afterYear : "") + "]"
+                                                                             : "")
+                                                                    color: win.mutedCol
+                                                                    font.pixelSize: 12
+                                                                    elide: Text.ElideRight
+                                                                }
+
+                                                                Label {
+                                                                    Layout.fillWidth: true
+                                                                    visible: backend.renameFilesOnApply && (previewItemRoot.modelData.proposedFilename || "") !== "" && previewItemRoot.modelData.proposedFilename !== previewItemRoot.modelData.file
+                                                                    text: qsTr("Rename: -> %1").arg(previewItemRoot.modelData.proposedFilename || "")
+                                                                    color: theme.accent
+                                                                    font.pixelSize: 11
+                                                                    elide: Text.ElideRight
+                                                                }
+                                                            }
+
+                                                            ActionButton {
+                                                                text: qsTr("Fix")
+                                                                implicitHeight: 30
+                                                                leftPadding: 10
+                                                                rightPadding: 10
+                                                                onClicked: win.openFixFor(previewItemRoot.modelData.path || "",
+                                                                                          (previewItemRoot.modelData.afterArtist || "") + " " + (previewItemRoot.modelData.afterTitle || ""))
+                                                            }
+                                                        }
+                                                        Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.borderCol; opacity: 0.25 }
+                                                    }
+                                                }
+                                            }
+
+                                            ListView {
+                                                id: unmatchedList
+                                                objectName: "unmatchedList"
+                                                anchors.fill: parent
+                                                visible: win.taggingTab === 1
+                                                clip: true
+                                                model: backend.unmatchedTrackRows
                                                 ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
                                                 delegate: Rectangle {
                                                     required property var modelData
                                                     width: ListView.view.width
-                                                    height: 54
-                                                    color: "transparent"
+                                                    height: 48
+                                                    color: umHover.hovered ? win.hoverTint : "transparent"
+                                                    Behavior on color { ColorAnimation { duration: 90 } }
+                                                    HoverHandler { id: umHover }
 
-                                                    ColumnLayout {
+                                                    RowLayout {
                                                         anchors.fill: parent
                                                         anchors.leftMargin: 16
-                                                        anchors.rightMargin: 16
-                                                        spacing: 2
+                                                        anchors.rightMargin: 12
+                                                        spacing: 10
 
                                                         Label {
                                                             Layout.fillWidth: true
-                                                            text: modelData.trackNum + "  " + modelData.file
+                                                            text: modelData.file
                                                             font.bold: true
                                                             elide: Text.ElideRight
                                                         }
-                                                        Label {
-                                                            Layout.fillWidth: true
-                                                            text: (modelData.beforeTitle !== "" ? modelData.beforeTitle : "-") + " -> " + modelData.afterTitle
-                                                            color: win.mutedCol
-                                                            elide: Text.ElideRight
+
+                                                        ActionButton {
+                                                            text: qsTr("Search / Fix")
+                                                            implicitHeight: 30
+                                                            leftPadding: 10
+                                                            rightPadding: 10
+                                                            onClicked: win.openFixFor(modelData.path, modelData.defaultQuery)
                                                         }
                                                     }
                                                     Rectangle { anchors.bottom: parent.bottom; width: parent.width; height: 1; color: win.borderCol; opacity: 0.25 }
@@ -956,7 +1606,7 @@ ApplicationWindow {
                                                 width: parent.width - 48
                                                 horizontalAlignment: Text.AlignHCenter
                                                 wrapMode: Text.Wrap
-                                                visible: previewList.count === 0 && !backend.identifyActive
+                                                visible: win.taggingTab === 0 && previewList.count === 0 && !backend.identifyActive
                                                 text: {
                                                     if (backend.identifyDecision === "selected")
                                                         return qsTr("No matching tracks found for this release.");
@@ -964,6 +1614,13 @@ ApplicationWindow {
                                                         return qsTr("Identification finished with warnings — adjust Settings or try again.");
                                                     return qsTr("Press I to identify the collection");
                                                 }
+                                                color: win.mutedCol
+                                            }
+
+                                            Label {
+                                                anchors.centerIn: parent
+                                                visible: win.taggingTab === 1 && unmatchedList.count === 0
+                                                text: qsTr("No unmatched files.")
                                                 color: win.mutedCol
                                             }
                                         }
@@ -997,12 +1654,10 @@ ApplicationWindow {
                                     color: win.mutedCol
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "expandAllDiscsButton"
                                     visible: backend.discs.length > 0
                                     text: backend.allDiscsExpanded ? qsTr("Collapse All") : qsTr("Expand All")
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.setAllDiscsExpanded(!backend.allDiscsExpanded)
                                 }
                             }
@@ -1032,8 +1687,9 @@ ApplicationWindow {
                                         height: discCol.implicitHeight
                                         radius: Math.max(4, theme.radius)
                                         color: theme.background
-                                        border.color: win.borderCol
+                                        border.color: discHeaderHover.hovered ? Qt.alpha(theme.accent, 0.65) : win.borderCol
                                         border.width: 1
+                                        Behavior on border.color { ColorAnimation { duration: 100 } }
 
                                         ColumnLayout {
                                             id: discCol
@@ -1045,7 +1701,8 @@ ApplicationWindow {
                                                 Layout.fillWidth: true
                                                 Layout.preferredHeight: 52
                                                 radius: Math.max(4, theme.radius)
-                                                color: discHeaderHover.hovered ? theme.colors.selection : "transparent"
+                                                color: discHeaderHover.hovered ? win.hoverTint : "transparent"
+                                                Behavior on color { ColorAnimation { duration: 100 } }
 
                                                 RowLayout {
                                                     anchors.fill: parent
@@ -1169,46 +1826,31 @@ ApplicationWindow {
                                     placeholderText: qsTr("USB pendrive mount path (e.g. /run/media/...)")
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "browseUsbButton"
                                     text: qsTr("Browse")
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.pickUsbFolder()
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "usbCapacityButton"
                                     text: qsTr("Capacity: %1").arg(backend.usbCapacity)
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.cycleUsbCapacity()
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "usbLayoutButton"
                                     text: backend.usbLayout === "flat" ? qsTr("Layout: Flat") : qsTr("Layout: By Album")
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.toggleUsbLayout()
                                 }
 
-                                Button {
+                                ActionButton {
                                     id: exportUsbButton
                                     objectName: "exportUsbButton"
                                     text: qsTr("Export to USB")
                                     highlighted: true
                                     enabled: backend.usbEntries.length > 0 && backend.usbFits && usbDestField.text.trim() !== "" && !backend.busy
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.exportUsb(usbDestField.text)
-                                    contentItem: Label {
-                                        text: exportUsbButton.text
-                                        font: exportUsbButton.font
-                                        color: exportUsbButton.enabled ? theme.accentForeground : win.mutedCol
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
                                 }
                             }
 
@@ -1296,22 +1938,13 @@ ApplicationWindow {
                                     onAccepted: backend.probeDownload(text, downloadDestField.text)
                                 }
 
-                                Button {
+                                ActionButton {
                                     id: probeButton
                                     objectName: "probeButton"
                                     text: qsTr("Load Playlist")
                                     highlighted: backend.downloadItems.length === 0
                                     enabled: downloadUrlField.text.trim() !== "" && !backend.busy && !backend.downloadActive
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.probeDownload(downloadUrlField.text, downloadDestField.text)
-                                    contentItem: Label {
-                                        text: probeButton.text
-                                        font: probeButton.font
-                                        color: probeButton.enabled ? (probeButton.highlighted ? theme.accentForeground : theme.foreground) : win.mutedCol
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
                                 }
                             }
 
@@ -1329,21 +1962,17 @@ ApplicationWindow {
                                     enabled: !backend.downloadActive
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "browseDownloadButton"
                                     text: qsTr("Browse")
                                     enabled: !backend.downloadActive
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.pickDownloadFolder()
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "formatButton"
                                     text: qsTr("Format: %1").arg(backend.downloadFormat)
                                     enabled: !backend.downloadActive
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.cycleDownloadFormat()
                                 }
 
@@ -1354,6 +1983,7 @@ ApplicationWindow {
                                     enabled: !backend.downloadActive
                                     focusPolicy: Qt.NoFocus
                                     onToggled: backend.togglePlaylistSubfolder()
+                                    HoverHandler { cursorShape: parent.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
                                 }
 
                                 CheckBox {
@@ -1363,42 +1993,30 @@ ApplicationWindow {
                                     enabled: !backend.downloadActive
                                     focusPolicy: Qt.NoFocus
                                     onToggled: backend.toggleForceRedownload()
+                                    HoverHandler { cursorShape: parent.enabled ? Qt.PointingHandCursor : Qt.ArrowCursor }
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "selectAllButton"
                                     text: backend.allDownloadItemsSelected ? qsTr("Deselect All") : qsTr("Select All")
                                     enabled: backend.downloadItems.length > 0 && !backend.downloadActive
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.selectAllDownloadItems(!backend.allDownloadItemsSelected)
                                 }
 
-                                Button {
+                                ActionButton {
                                     id: downloadStartButton
                                     objectName: "downloadStartButton"
                                     visible: !backend.downloadActive
                                     text: qsTr("Download Selected")
                                     highlighted: true
                                     enabled: backend.canStartDownload && downloadUrlField.text.trim() !== ""
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.startDownload(downloadUrlField.text, downloadDestField.text)
-                                    contentItem: Label {
-                                        text: downloadStartButton.text
-                                        font: downloadStartButton.font
-                                        color: downloadStartButton.enabled ? theme.accentForeground : win.mutedCol
-                                        horizontalAlignment: Text.AlignHCenter
-                                        verticalAlignment: Text.AlignVCenter
-                                    }
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "cancelDownloadButton"
                                     visible: backend.downloadActive
                                     text: qsTr("Cancel")
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: backend.cancelDownload()
                                 }
                             }
@@ -1483,7 +2101,8 @@ ApplicationWindow {
                                         required property var modelData
                                         width: ListView.view.width
                                         height: 48
-                                        color: dlHover.hovered ? theme.colors.selection : "transparent"
+                                        color: dlHover.hovered ? win.hoverTint : "transparent"
+                                        Behavior on color { ColorAnimation { duration: 90 } }
 
                                         RowLayout {
                                             anchors.fill: parent
@@ -1568,11 +2187,9 @@ ApplicationWindow {
                                     elide: Text.ElideMiddle
                                 }
 
-                                Button {
+                                ActionButton {
                                     objectName: "openDownloadedButton"
                                     text: qsTr("Open in Collection")
-                                    Material.roundedScale: theme.radius
-                                    focusPolicy: Qt.NoFocus
                                     onClicked: {
                                         backend.openDownloadedInCollection()
                                         win.mode = 0
@@ -1633,10 +2250,8 @@ ApplicationWindow {
                                                 text: backend.configSourcePath
                                                 placeholderText: qsTr("Default collection folder")
                                             }
-                                            Button {
+                                            ActionButton {
                                                 text: qsTr("Browse")
-                                                Material.roundedScale: theme.radius
-                                                focusPolicy: Qt.NoFocus
                                                 onClicked: backend.pickConfigSourceFolder()
                                             }
                                         }
@@ -1651,10 +2266,8 @@ ApplicationWindow {
                                                 text: backend.downloadDest
                                                 placeholderText: qsTr("Default download folder")
                                             }
-                                            Button {
+                                            ActionButton {
                                                 text: qsTr("Browse")
-                                                Material.roundedScale: theme.radius
-                                                focusPolicy: Qt.NoFocus
                                                 onClicked: backend.pickDownloadFolder()
                                             }
                                         }
@@ -1689,11 +2302,9 @@ ApplicationWindow {
                                                 echoMode: win.showApiKey ? TextInput.Normal : TextInput.Password
                                                 placeholderText: qsTr("AcoustID API key (free at acoustid.org/new-application)")
                                             }
-                                            Button {
+                                            ActionButton {
                                                 objectName: "toggleApiKeyButton"
                                                 text: win.showApiKey ? qsTr("Hide") : qsTr("Show")
-                                                Material.roundedScale: theme.radius
-                                                focusPolicy: Qt.NoFocus
                                                 onClicked: win.showApiKey = !win.showApiKey
                                             }
                                         }
@@ -1825,6 +2436,134 @@ ApplicationWindow {
                                         }
                                     }
                                 }
+
+                                // 5. Optional AI Assist (only for unmatched/ambiguous tracks)
+                                Rectangle {
+                                    Layout.fillWidth: true
+                                    implicitHeight: aiCfgCol.implicitHeight + 28
+                                    radius: Math.max(4, theme.radius)
+                                    color: win.surfaceBg
+                                    border.color: win.borderCol
+                                    border.width: 1
+
+                                    ColumnLayout {
+                                        id: aiCfgCol
+                                        anchors.fill: parent
+                                        anchors.margins: 14
+                                        spacing: 10
+
+                                        RowLayout {
+                                            spacing: 8
+                                            BulkIcon { name: "ai"; size: 16; iconColor: theme.accent }
+                                            Label { text: qsTr("AI Assist (Optional)"); font.bold: true; color: theme.accent }
+                                        }
+
+                                        CheckBox {
+                                            id: cfgAiEnabledCheck
+                                            objectName: "cfgAiEnabledCheck"
+                                            text: qsTr("Enable optional AI Assist (only for unmatched or ambiguous tracks)")
+                                            checked: backend.configAiEnabled
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+
+                                            Label { text: qsTr("Provider:"); color: win.mutedCol }
+                                            ComboBox {
+                                                id: cfgAiProviderCombo
+                                                objectName: "cfgAiProviderCombo"
+                                                Layout.fillWidth: true
+                                                model: backend.discoveredAiProviders
+                                                textRole: "displayLabel"
+                                                currentIndex: {
+                                                    var list = backend.discoveredAiProviders;
+                                                    if (!list) return -1;
+                                                    for (var i = 0; i < list.length; ++i) {
+                                                        if (list[i].id === backend.configAiProvider)
+                                                            return i;
+                                                    }
+                                                    // Auto-select first installed harness when none configured yet
+                                                    for (var j = 0; j < list.length; ++j) {
+                                                        if (list[j].installed && list[j].kind === "harness")
+                                                            return j;
+                                                    }
+                                                    return list.length > 0 ? 0 : -1;
+                                                }
+                                            }
+
+                                            ActionButton {
+                                                objectName: "refreshAiProvidersButton"
+                                                text: qsTr("Refresh")
+                                                enabled: !backend.busy
+                                                onClicked: backend.discoverAiProviders()
+                                            }
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            spacing: 10
+
+                                            Label { text: qsTr("Model:"); color: win.mutedCol }
+                                            ComboBox {
+                                                id: cfgAiModelCombo
+                                                objectName: "cfgAiModelCombo"
+                                                Layout.fillWidth: true
+                                                model: (win.selectedAiProvider && win.selectedAiProvider.models) ? win.selectedAiProvider.models : []
+                                                textRole: "label"
+                                                currentIndex: {
+                                                    var ms = (win.selectedAiProvider && win.selectedAiProvider.models) ? win.selectedAiProvider.models : [];
+                                                    for (var i = 0; i < ms.length; ++i) {
+                                                        if (ms[i].id === backend.configAiModel)
+                                                            return i;
+                                                    }
+                                                    return ms.length > 0 ? 0 : -1;
+                                                }
+                                            }
+                                        }
+
+                                        Label {
+                                            Layout.fillWidth: true
+                                            visible: win.selectedAiProvider !== null && win.selectedAiProvider.kind === "harness"
+                                            font.pixelSize: 11
+                                            color: (win.selectedAiProvider && win.selectedAiProvider.installed)
+                                                   ? (theme.colors.green || win.mutedCol)
+                                                   : (theme.colors.yellow || win.mutedCol)
+                                            text: (win.selectedAiProvider && win.selectedAiProvider.installed)
+                                                  ? qsTr("Detected harness: %1 (no API key needed)").arg(win.selectedAiProvider.binaryPath)
+                                                  : qsTr("CLI not found in PATH — install it or pick another detected provider")
+                                            wrapMode: Text.Wrap
+                                        }
+
+                                        TextField {
+                                            id: cfgAiBaseUrlField
+                                            objectName: "cfgAiBaseUrlField"
+                                            visible: win.selectedAiProvider !== null && win.selectedAiProvider.needsBaseUrl
+                                            Layout.fillWidth: true
+                                            text: backend.configAiBaseUrl
+                                            placeholderText: qsTr("Base URL (e.g. http://127.0.0.1:11434/v1 for Ollama)")
+                                        }
+
+                                        RowLayout {
+                                            Layout.fillWidth: true
+                                            visible: win.selectedAiProvider !== null && win.selectedAiProvider.needsApiKey
+                                            spacing: 10
+                                            TextField {
+                                                id: cfgAiApiKeyField
+                                                objectName: "cfgAiApiKeyField"
+                                                Layout.fillWidth: true
+                                                text: backend.configAiApiKey
+                                                echoMode: win.showAiApiKey ? TextInput.Normal : TextInput.Password
+                                                placeholderText: qsTr("AI API key (optional, masked, never logged)")
+                                            }
+                                            ActionButton {
+                                                objectName: "toggleAiApiKeyButton"
+                                                text: win.showAiApiKey ? qsTr("Hide") : qsTr("Show")
+                                                onClicked: win.showAiApiKey = !win.showAiApiKey
+                                            }
+                                        }
+                                    }
+                                }
                             }
                         }
                     }
@@ -1853,11 +2592,214 @@ ApplicationWindow {
                             elide: Text.ElideRight
                         }
 
-                        Label {
-                            text: qsTr("? Shortcuts")
-                            color: win.mutedCol
-                            font.pixelSize: 11
+                        Rectangle {
+                            implicitWidth: shortcutsLabel.implicitWidth + 14
+                            implicitHeight: 22
+                            radius: 4
+                            color: shortcutsMouse.containsMouse ? win.hoverTint : "transparent"
+                            Behavior on color { ColorAnimation { duration: 100 } }
+
+                            Label {
+                                id: shortcutsLabel
+                                anchors.centerIn: parent
+                                text: qsTr("? Shortcuts")
+                                color: shortcutsMouse.containsMouse ? theme.foreground : win.mutedCol
+                                font.pixelSize: 11
+                            }
+
+                            MouseArea {
+                                id: shortcutsMouse
+                                anchors.fill: parent
+                                hoverEnabled: true
+                                cursorShape: Qt.PointingHandCursor
+                                onClicked: help.opened ? help.close() : help.open()
+                            }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: trackFixPopup
+        objectName: "trackFixPopup"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(720, win.width - 64)
+        modal: true
+        focus: true
+        padding: 20
+        background: Rectangle {
+            color: theme.background
+            border.color: win.borderCol
+            border.width: 1
+            radius: Math.max(6, theme.radius)
+        }
+
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Fix Track Metadata")
+                    font.pixelSize: 16
+                    font.bold: true
+                }
+                ActionButton {
+                    text: qsTr("Close")
+                    implicitHeight: 30
+                    onClicked: trackFixPopup.close()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                text: backend.activeFixFile
+                font.pixelSize: 11
+                color: win.mutedCol
+                elide: Text.ElideMiddle
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                spacing: 8
+                TextField {
+                    id: trackFixSearchField
+                    objectName: "trackFixSearchField"
+                    Layout.fillWidth: true
+                    placeholderText: qsTr("Search artist, song, or album...")
+                    onAccepted: backend.searchTrackManual(text)
+                }
+                ActionButton {
+                    objectName: "trackFixSearchButton"
+                    text: backend.manualSearchBusy ? qsTr("Searching…") : qsTr("Search")
+                    highlighted: true
+                    enabled: !backend.manualSearchBusy && trackFixSearchField.text.trim() !== ""
+                    onClicked: backend.searchTrackManual(trackFixSearchField.text)
+                }
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 210
+                radius: Math.max(4, theme.radius)
+                color: win.surfaceBg
+                border.color: win.borderCol
+                border.width: 1
+
+                ListView {
+                    anchors.fill: parent
+                    anchors.margins: 6
+                    clip: true
+                    model: backend.manualSearchResults
+                    spacing: 6
+                    ScrollBar.vertical: ScrollBar { policy: ScrollBar.AsNeeded }
+                    delegate: Rectangle {
+                        required property var modelData
+                        required property int index
+                        width: ListView.view.width
+                        height: 54
+                        radius: Math.max(4, theme.radius)
+                        color: srHover.hovered ? win.hoverTint : "transparent"
+                        HoverHandler { id: srHover }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 8
+                            anchors.rightMargin: 8
+                            spacing: 10
+
+                            Image {
+                                Layout.preferredWidth: 42
+                                Layout.preferredHeight: 42
+                                asynchronous: true
+                                cache: true
+                                fillMode: Image.PreserveAspectCrop
+                                source: modelData.coverUrl
+                            }
+
+                            ColumnLayout {
+                                Layout.fillWidth: true
+                                spacing: 2
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.title
+                                    font.bold: true
+                                    elide: Text.ElideRight
+                                }
+                                Label {
+                                    Layout.fillWidth: true
+                                    text: modelData.artist + " · " + modelData.album
+                                          + (modelData.year !== "" ? " (" + modelData.year + ")" : "")
+                                          + " · [" + modelData.source + "]"
+                                    font.pixelSize: 11
+                                    color: win.mutedCol
+                                    elide: Text.ElideRight
+                                }
+                            }
+
+                            ActionButton {
+                                text: qsTr("Use")
+                                highlighted: true
+                                implicitHeight: 30
+                                leftPadding: 12
+                                rightPadding: 12
+                                onClicked: {
+                                    backend.applyManualSearchResult(index);
+                                    trackFixPopup.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            Rectangle { Layout.fillWidth: true; Layout.preferredHeight: 1; color: win.borderCol; opacity: 0.6 }
+
+            Label {
+                text: qsTr("Manual Edit")
+                font.pixelSize: 12
+                font.bold: true
+                color: theme.accent
+            }
+
+            GridLayout {
+                Layout.fillWidth: true
+                columns: 2
+                columnSpacing: 10
+                rowSpacing: 8
+
+                TextField { id: fixTitleField; Layout.fillWidth: true; placeholderText: qsTr("Title") }
+                TextField { id: fixArtistField; Layout.fillWidth: true; placeholderText: qsTr("Artist") }
+                TextField { id: fixAlbumField; Layout.fillWidth: true; placeholderText: qsTr("Album") }
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 8
+                    TextField { id: fixYearField; Layout.fillWidth: true; placeholderText: qsTr("Year") }
+                    TextField { id: fixTrackNumField; Layout.preferredWidth: 90; placeholderText: qsTr("Track #") }
+                }
+            }
+
+            TextField {
+                id: fixFilenameField
+                Layout.fillWidth: true
+                placeholderText: qsTr("New filename")
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    objectName: "saveManualEditButton"
+                    text: qsTr("Save Edit")
+                    highlighted: true
+                    onClicked: {
+                        backend.saveManualTrackEdit(fixTitleField.text, fixArtistField.text, fixAlbumField.text,
+                                                    fixYearField.text, fixTrackNumField.text, fixFilenameField.text);
+                        trackFixPopup.close();
                     }
                 }
             }

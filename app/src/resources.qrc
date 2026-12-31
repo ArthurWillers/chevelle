@@ -3,6 +3,14 @@
         <file alias="Main.qml">Main.qml</file>
         <file alias="chevelle-desktop.svg">../share/chevelle-desktop.svg</file>
         <file alias="chevelle-logo.svg">../../assets/chevelle-logo.svg</file>
+        <file alias="icons/collection.svg">../share/icons/collection.svg</file>
+        <file alias="icons/tagging.svg">../share/icons/tagging.svg</file>
+        <file alias="icons/discs.svg">../share/icons/discs.svg</file>
+        <file alias="icons/download.svg">../share/icons/download.svg</file>
+        <file alias="icons/settings.svg">../share/icons/settings.svg</file>
+        <file alias="icons/ai.svg">../share/icons/ai.svg</file>
+        <file alias="icons/folder-open.svg">../share/icons/folder-open.svg</file>
+        <file alias="icons/external-link.svg">../share/icons/external-link.svg</file>
         <file alias="i18n/en.json">i18n/en.json</file>
         <file alias="i18n/da.json">i18n/da.json</file>
         <file alias="i18n/pt-BR.json">i18n/pt-BR.json</file>

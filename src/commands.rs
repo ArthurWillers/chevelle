@@ -11,12 +11,13 @@ use crate::core::downloader::{
     resolve_download_dir,
 };
 use crate::core::error::ChevelleError;
+use crate::core::metadata::ai_assist::{discover_ai_providers, run_ai_assist};
 use crate::core::metadata::canonical::AlbumTagPlan;
 use crate::core::metadata::provider::{OnlineMetadataClient, find_fpcalc};
 use crate::core::metadata::tagger::{
-    apply_album_plan_with_backup, default_backup_dir, undo_tag_backup,
+    apply_album_plan_with_options, default_backup_dir, undo_tag_backup,
 };
-use crate::core::metadata::{identify_target, scan_collection};
+use crate::core::metadata::{identify_per_track, identify_target, scan_collection};
 use crate::core::preferences::Preferences;
 use crate::core::splitter::{SplitMode, Splitter, find_audio_files, format_mm_ss};
 use crate::core::usb::{export_usb, plan_usb};
@@ -60,6 +61,7 @@ struct DrivesOutput {
 #[derive(Debug, Serialize)]
 struct TagApplyOutput {
     applied_files: usize,
+    renamed_files: usize,
     backup_path: PathBuf,
     cover_embedded: bool,
 }
@@ -130,10 +132,26 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
         Command::Identify {
             path,
             release_mbid,
+            per_track,
             json,
         } => {
-            let report =
-                identify_target(&path, prefs.acoustid_api_key, release_mbid.as_deref()).await?;
+            let report = if per_track {
+                identify_per_track(&path, prefs.acoustid_api_key, |ev| {
+                    if json {
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            eprintln!("{line}");
+                        }
+                    } else {
+                        eprintln!(
+                            "[{}/{}] {} ({} matched)",
+                            ev.current, ev.total, ev.filename, ev.matched
+                        );
+                    }
+                })
+                .await?
+            } else {
+                identify_target(&path, prefs.acoustid_api_key, release_mbid.as_deref()).await?
+            };
             if json {
                 print_json(&report)?;
             } else {
@@ -149,10 +167,225 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
             Ok(())
         }
 
+        Command::AiAssist {
+            path,
+            files,
+            verify,
+            plan,
+            json,
+        } => {
+            let report = if verify {
+                let plan_path = plan.ok_or_else(|| {
+                    ChevelleError::InvalidArgument(
+                        "Missing --plan <file> required with --verify.".to_string(),
+                    )
+                })?;
+                let content = std::fs::read_to_string(&plan_path)?;
+                let existing_plan: AlbumTagPlan = serde_json::from_str(&content).map_err(|e| {
+                    ChevelleError::InvalidArgument(format!("Invalid AlbumTagPlan JSON: {e}"))
+                })?;
+                crate::core::metadata::ai_assist::run_ai_verify(
+                    &path,
+                    &prefs,
+                    &existing_plan,
+                    |ev| {
+                        if json {
+                            if let Ok(line) = serde_json::to_string(&ev) {
+                                eprintln!("{line}");
+                            }
+                        } else {
+                            eprintln!(
+                                "[{}/{}] {} ({} corrections)",
+                                ev.current, ev.total, ev.filename, ev.matched
+                            );
+                        }
+                    },
+                )
+                .await?
+            } else {
+                run_ai_assist(&path, &prefs, &files, |ev| {
+                    if json {
+                        if let Ok(line) = serde_json::to_string(&ev) {
+                            eprintln!("{line}");
+                        }
+                    } else {
+                        eprintln!(
+                            "[{}/{}] {} ({} matched)",
+                            ev.current, ev.total, ev.filename, ev.matched
+                        );
+                    }
+                })
+                .await?
+            };
+            if json {
+                print_json(&report)?;
+            } else {
+                println!(
+                    "AI Assist {}: {:?}",
+                    report.target.display(),
+                    report.decision
+                );
+                for w in &report.warnings {
+                    eprintln!("warning: {w}");
+                }
+            }
+            Ok(())
+        }
+
+        Command::SearchTrack {
+            query,
+            artist,
+            title,
+            limit,
+            json,
+        } => {
+            let client = OnlineMetadataClient::new(prefs.acoustid_api_key)?;
+            let (deezer_res, itunes_res) = tokio::join!(
+                client.search_deezer_tracks(&query, artist.as_deref(), title.as_deref(), limit),
+                client.search_itunes_tracks(&query, artist.as_deref(), title.as_deref(), limit),
+            );
+            let mut results = Vec::new();
+            let mut seen_keys = std::collections::HashSet::<(String, String, String)>::new();
+            let mut combined = deezer_res.unwrap_or_default();
+            combined.extend(itunes_res.unwrap_or_default());
+            combined.sort_by(|a, b| {
+                b.canonical_score
+                    .cmp(&a.canonical_score)
+                    .then_with(|| a.year.unwrap_or(u32::MAX).cmp(&b.year.unwrap_or(u32::MAX)))
+            });
+            for r in combined {
+                let key = (
+                    r.artist.to_lowercase(),
+                    r.title.to_lowercase(),
+                    r.album.to_lowercase(),
+                );
+                if seen_keys.insert(key) {
+                    results.push(r);
+                }
+            }
+
+            // Enrich with MusicBrainz text search only when fewer than 4 strong canonical hits exist.
+            let strong_hits = results.iter().filter(|r| r.canonical_score >= 130).count();
+            if strong_hits < 4 {
+                let search_title = title.as_deref().unwrap_or(&query);
+                if let Ok(mb_matches) = client
+                    .search_recording_matches_by_text(search_title, artist.as_deref(), None)
+                    .await
+                {
+                    for m in mb_matches.into_iter().take(2) {
+                        if let Ok(releases) = client
+                            .fetch_releases_for_recording(&m.mbid, m.score, true)
+                            .await
+                        {
+                            for rel in releases.into_iter().take(2) {
+                                let cover = crate::core::metadata::provider::cover_art_archive_url(
+                                    &rel.release_mbid,
+                                );
+                                let track_num = rel
+                                    .tracks
+                                    .iter()
+                                    .find(|t| t.recording_mbid == m.mbid)
+                                    .map(|t| (t.track_number, t.disc_number, t.title.clone()));
+                                let (tn, dn, t_title) = track_num.unwrap_or_else(|| {
+                                    (1, 1, m.title.clone().unwrap_or_else(|| query.clone()))
+                                });
+                                let artist_name =
+                                    m.artist.clone().unwrap_or_else(|| rel.album_artist.clone());
+                                let key = (
+                                    artist_name.to_lowercase(),
+                                    t_title.to_lowercase(),
+                                    rel.title.to_lowercase(),
+                                );
+                                if seen_keys.insert(key) {
+                                    let scored = crate::core::metadata::canonical::score_candidate(
+                                        &rel,
+                                        rel.canonical_year(),
+                                    );
+                                    results.push(
+                                        crate::core::metadata::provider::TrackSearchResult {
+                                            source: "musicbrainz".to_string(),
+                                            title: t_title,
+                                            artist: artist_name,
+                                            album: rel.title.clone(),
+                                            album_artist: rel.album_artist.clone(),
+                                            year: rel.canonical_year(),
+                                            track_number: Some(tn),
+                                            track_total: Some(
+                                                rel.tracks
+                                                    .iter()
+                                                    .filter(|t| t.disc_number == dn)
+                                                    .count()
+                                                    as u32,
+                                            ),
+                                            disc_number: Some(dn),
+                                            disc_total: Some(rel.disc_count.max(1)),
+                                            genre: rel.genre.clone(),
+                                            release_mbid: Some(rel.release_mbid.clone()),
+                                            release_group_mbid: Some(
+                                                rel.release_group_mbid.clone(),
+                                            ),
+                                            recording_mbid: Some(m.mbid.clone()),
+                                            cover_art_url: Some(cover),
+                                            external_url: Some(format!(
+                                                "https://musicbrainz.org/release/{}",
+                                                rel.release_mbid
+                                            )),
+                                            canonical_score: scored.score,
+                                        },
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            results.sort_by_key(|a| std::cmp::Reverse(a.canonical_score));
+            results.truncate(limit.clamp(1, 25));
+
+            if json {
+                print_json(&serde_json::json!({ "results": results }))?;
+            } else {
+                for r in &results {
+                    println!(
+                        "[{}] {} — {} ({}, {})",
+                        r.source,
+                        r.artist,
+                        r.title,
+                        r.album,
+                        r.year.map(|y| y.to_string()).unwrap_or_default()
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        Command::AiDiscover { json } => {
+            let providers = discover_ai_providers().await;
+            if json {
+                print_json(&serde_json::json!({ "providers": providers }))?;
+            } else {
+                for p in &providers {
+                    println!(
+                        "{} [{}] ({} models)",
+                        p.label,
+                        if p.installed {
+                            "installed"
+                        } else {
+                            "not installed"
+                        },
+                        p.models.len()
+                    );
+                }
+            }
+            Ok(())
+        }
+
         Command::TagApply {
             plan,
             confirm,
             fetch_cover,
+            rename_files,
             backup_dir,
             json,
         } => {
@@ -162,35 +395,70 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                 ));
             }
             let raw = std::fs::read_to_string(&plan)?;
-            let album_plan: AlbumTagPlan = serde_json::from_str(&raw).map_err(|e| {
+            let mut album_plan: AlbumTagPlan = serde_json::from_str(&raw).map_err(|e| {
                 ChevelleError::InvalidArgument(format!("Invalid AlbumTagPlan JSON: {e}"))
             })?;
+            crate::core::metadata::canonical::unify_album_cover_urls(&mut album_plan);
 
-            let cover_bytes = if fetch_cover {
+            let mut default_cover: Option<Vec<u8>> = None;
+            let mut covers_by_key = std::collections::HashMap::<String, Vec<u8>>::new();
+
+            if fetch_cover {
                 let client = OnlineMetadataClient::new(prefs.acoustid_api_key)?;
-                client
-                    .fetch_cover_art(&album_plan.release_mbid, &album_plan.release_group_mbid)
-                    .await
-                    .map(|(bytes, _)| bytes)
-            } else {
-                None
-            };
+                let is_mixed =
+                    album_plan.release_mbid == "per-track" || album_plan.release_mbid.is_empty();
+                if is_mixed {
+                    for fp in &album_plan.file_plans {
+                        if let Some(ref url) = fp.cover_art_url
+                            && !url.is_empty()
+                            && !covers_by_key.contains_key(url)
+                            && let Some(bytes) = client.fetch_cover_art_url(url).await
+                        {
+                            covers_by_key.insert(url.clone(), bytes);
+                        } else if fp
+                            .cover_art_url
+                            .as_deref()
+                            .is_none_or(|u| !covers_by_key.contains_key(u))
+                            && let Some(ref rmbid) = fp.after.release_mbid
+                            && !rmbid.is_empty()
+                            && !covers_by_key.contains_key(rmbid)
+                        {
+                            let rg = fp.release_group_mbid.as_deref().unwrap_or("");
+                            if let Some((bytes, _)) = client.fetch_cover_art(rmbid, rg).await {
+                                covers_by_key.insert(rmbid.clone(), bytes);
+                            }
+                        }
+                    }
+                } else {
+                    default_cover = client
+                        .fetch_cover_art(&album_plan.release_mbid, &album_plan.release_group_mbid)
+                        .await
+                        .map(|(bytes, _)| bytes);
+                }
+            }
 
             let bdir = backup_dir.unwrap_or_else(default_backup_dir);
-            let backup_path =
-                apply_album_plan_with_backup(&album_plan, cover_bytes.as_deref(), &bdir)?;
+            let res = apply_album_plan_with_options(
+                &album_plan,
+                default_cover.as_deref(),
+                &covers_by_key,
+                &bdir,
+                rename_files,
+            )?;
 
             let out = TagApplyOutput {
-                applied_files: album_plan.file_plans.len(),
-                backup_path,
-                cover_embedded: cover_bytes.is_some(),
+                applied_files: res.applied_files,
+                renamed_files: res.renamed_files,
+                backup_path: res.backup_path,
+                cover_embedded: default_cover.is_some() || !covers_by_key.is_empty(),
             };
             if json {
                 print_json(&out)?;
             } else {
                 println!(
-                    "Applied tags to {} file(s). Backup: {}",
+                    "Applied tags to {} file(s) ({} renamed). Backup: {}",
                     out.applied_files,
+                    out.renamed_files,
                     out.backup_path.display()
                 );
             }
@@ -706,6 +974,16 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                 .is_some_and(|s| s.trim().is_empty())
             {
                 new_prefs.download_cookies_browser = None;
+            }
+            for opt in [
+                &mut new_prefs.ai_base_url,
+                &mut new_prefs.ai_model,
+                &mut new_prefs.ai_api_key,
+                &mut new_prefs.ai_acp_command,
+            ] {
+                if opt.as_deref().is_some_and(|s| s.trim().is_empty()) {
+                    *opt = None;
+                }
             }
             if new_prefs.burn_speed == 0 {
                 new_prefs.burn_speed = 4;

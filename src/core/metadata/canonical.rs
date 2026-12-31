@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::metadata::provider::parse_filename_query;
+use crate::core::metadata::provider::{RecordingMatch, parse_filename_query};
 use crate::core::metadata::tagger::TagSnapshot;
 
 /// Default minimum confidence (0.0..=1.0) required to auto-select a canonical release.
@@ -50,6 +50,98 @@ pub struct ReleaseCandidate {
     pub from_text_fallback: bool,
 }
 
+/// True when an album title strongly indicates a compilation, greatest-hits package,
+/// tribute, karaoke, or multi-year anthology rather than an original studio album.
+/// Avoids false positives on studio album titles containing bare words like "ultimate"
+/// ("The Ultimate Sin") or "gold" ("Gold Against the Soul").
+pub fn has_compilation_title_pattern(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    let phrases = [
+        "youtube",
+        "greatest hits",
+        "best of",
+        "very best",
+        "anthology",
+        "essential",
+        "collection",
+        "the classics",
+        "years of",
+        "first harvest",
+        "super hits",
+        "ultimate hits",
+        "ultimate collection",
+        "definitive",
+        "complete singles",
+        "the singles",
+        "lullaby versions",
+        "performs ",
+        "tribute",
+        "karaoke",
+        "in the style of",
+        "hits of",
+        "solid gold",
+        "pure gold",
+        "gold collection",
+    ];
+    if phrases.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    has_year_range(&lower)
+}
+
+fn has_year_range(lower: &str) -> bool {
+    let chars: Vec<char> = lower.chars().collect();
+    let mut i = 0;
+    while i + 9 <= chars.len() {
+        if chars[i..i + 4].iter().all(|c| c.is_ascii_digit()) {
+            let start: u32 = chars[i..i + 4]
+                .iter()
+                .collect::<String>()
+                .parse()
+                .unwrap_or(0);
+            let mut j = i + 4;
+            while j < chars.len() && chars[j].is_whitespace() {
+                j += 1;
+            }
+            if j < chars.len() && matches!(chars[j], '-' | '\u{2013}' | '\u{2014}') {
+                j += 1;
+                while j < chars.len() && chars[j].is_whitespace() {
+                    j += 1;
+                }
+                if j + 4 <= chars.len() && chars[j..j + 4].iter().all(|c| c.is_ascii_digit()) {
+                    let end: u32 = chars[j..j + 4]
+                        .iter()
+                        .collect::<String>()
+                        .parse()
+                        .unwrap_or(0);
+                    if (1950..=2030).contains(&start) && (1950..=2030).contains(&end) && end > start
+                    {
+                        return true;
+                    }
+                }
+            }
+        }
+        i += 1;
+    }
+    false
+}
+
+/// True when an album title indicates a deluxe, expanded, anniversary, or remastered reissue.
+pub fn is_deluxe_or_remaster_edition(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    let markers = [
+        "deluxe",
+        "expanded",
+        "anniversary",
+        "bonus track",
+        "remastered",
+        "remaster",
+        "special edition",
+        "collector's edition",
+    ];
+    markers.iter().any(|m| lower.contains(m))
+}
+
 impl ReleaseCandidate {
     /// Parse release year as `u32` (prefers `first_release_date`, falls back to `date`).
     pub fn canonical_year(&self) -> Option<u32> {
@@ -75,12 +167,8 @@ impl ReleaseCandidate {
         }) {
             return true;
         }
-        let title_lower = self.title.to_lowercase();
         let artist_lower = self.album_artist.to_lowercase();
-        title_lower.contains("youtube")
-            || title_lower.contains("greatest hits")
-            || title_lower.contains("best of")
-            || artist_lower == "various artists"
+        has_compilation_title_pattern(&self.title) || artist_lower == "various artists"
     }
 }
 
@@ -210,11 +298,18 @@ pub fn score_candidate(
         }
     }
 
-    // Reject YouTube / generic compilation indicators
+    // Reject YouTube / disguised compilation indicators / deluxe reissues
     let title_lower = candidate.title.to_lowercase();
     if title_lower.contains("youtube") || title_lower.contains("yt rip") {
         score -= 200;
         reasons.push("-200 YouTube compilation source".into());
+    } else if has_compilation_title_pattern(&candidate.title) {
+        score -= 130;
+        reasons.push("-130 compilation-style title".into());
+    }
+    if is_deluxe_or_remaster_edition(&candidate.title) {
+        score -= 35;
+        reasons.push("-35 deluxe/remaster/expanded edition".into());
     }
     if candidate
         .album_artist
@@ -363,6 +458,397 @@ pub fn select_canonical_release(
     }
 }
 
+/// Returns true when a title/album indicates an alternate version (live, demo, remix,
+/// acoustic, symphonic, 5.1 mix, karaoke, tribute, etc.) rather than the studio recording.
+pub fn is_alternate_version_title(s: &str) -> bool {
+    let lower = s.to_lowercase();
+    let markers = [
+        "(live",
+        " live)",
+        "[live",
+        " live]",
+        "- live",
+        "(demo",
+        " demo)",
+        "(remix",
+        " remix)",
+        "(acoustic",
+        " acoustic)",
+        "symphonic",
+        "5.1 mix",
+        "reworked",
+        "karaoke",
+        "instrumental",
+        "new version",
+        "tribute",
+        "radio edit",
+        "club mix",
+        "extended mix",
+    ];
+    markers.iter().any(|m| lower.contains(m))
+}
+
+/// Rank and deduplicate `RecordingMatch` entries from AcoustID / MusicBrainz search results,
+/// rejecting clear false positives when the local file has descriptive artist/title metadata.
+/// Prefers clean studio `Album` release-groups and penalizes live/demo/remix versions unless asked for.
+pub fn select_ranked_recording_matches<'a>(
+    matches: &'a [RecordingMatch],
+    expected_artist: Option<&str>,
+    expected_title: Option<&str>,
+    max_count: usize,
+) -> Vec<&'a RecordingMatch> {
+    if matches.is_empty() || max_count == 0 {
+        return Vec::new();
+    }
+
+    let norm_exp_artist = expected_artist
+        .map(normalize_title)
+        .filter(|s| s.len() >= 2);
+    let norm_exp_title = expected_title
+        .map(normalize_title)
+        .filter(|s| s.len() >= 3 && !is_generic_track_name(s));
+    let exp_wants_alt = expected_title.is_some_and(is_alternate_version_title);
+
+    // Count occurrences per MBID so recordings corroborated by multiple AcoustID results get a boost.
+    let mut counts = std::collections::HashMap::<&str, usize>::new();
+    for m in matches {
+        *counts.entry(m.mbid.as_str()).or_insert(0) += 1;
+    }
+
+    let mut ranked: Vec<(&'a RecordingMatch, i32)> = Vec::new();
+    let mut seen = HashSet::<&str>::new();
+
+    for m in matches {
+        if !seen.insert(m.mbid.as_str()) {
+            continue;
+        }
+        let mut rank: i32 = (m.score.clamp(0.0, 1.0) * 100.0).round() as i32;
+
+        if let Some(ref exp_a) = norm_exp_artist
+            && let Some(ref cand_a) = m.artist
+        {
+            if artists_compatible(exp_a, &normalize_title(cand_a)) {
+                rank += 60;
+            } else {
+                // Reject clear artist mismatch (e.g. Michael Jackson vs random artist)
+                continue;
+            }
+        }
+
+        if let Some(ref exp_t) = norm_exp_title
+            && let Some(ref cand_t) = m.title
+        {
+            if titles_compatible(exp_t, &normalize_title(cand_t)) {
+                rank += 60;
+            } else {
+                // Reject clear title mismatch (e.g. Billie Jean vs Viet Nam)
+                continue;
+            }
+        }
+
+        // Penalize alternate versions (live/demo/remix/symphonic) unless the local file asked for one.
+        if !exp_wants_alt && m.title.as_deref().is_some_and(is_alternate_version_title) {
+            rank -= 90;
+        }
+
+        // Reward recordings tied to a clean studio Album release-group by the expected artist.
+        if !m.release_groups.is_empty() {
+            let has_clean_album = m.release_groups.iter().any(|rg| {
+                let is_album = rg
+                    .primary_type
+                    .as_deref()
+                    .is_some_and(|t| t.eq_ignore_ascii_case("album"));
+                let clean_secondary = rg.secondary_types.is_empty();
+                let artist_ok = match (&norm_exp_artist, rg.artists.is_empty()) {
+                    (Some(exp_a), false) => rg
+                        .artists
+                        .iter()
+                        .any(|a| artists_compatible(exp_a, &normalize_title(a))),
+                    _ => true,
+                };
+                is_album && clean_secondary && artist_ok
+            });
+            if has_clean_album {
+                rank += 80;
+            } else {
+                rank -= 70;
+            }
+        }
+
+        let freq = counts.get(m.mbid.as_str()).copied().unwrap_or(1);
+        rank += ((freq.saturating_sub(1)).min(5) * 4) as i32;
+
+        ranked.push((m, rank));
+    }
+
+    ranked.sort_by(|a, b| {
+        b.1.cmp(&a.1)
+            .then_with(|| b.0.score.total_cmp(&a.0.score))
+            .then_with(|| a.0.mbid.cmp(&b.0.mbid))
+    });
+
+    ranked.into_iter().take(max_count).map(|(m, _)| m).collect()
+}
+
+/// Select the best `RecordingMatch` from AcoustID / MusicBrainz search results,
+/// rejecting clear false positives when the local file has descriptive artist/title metadata.
+pub fn select_best_recording_match<'a>(
+    matches: &'a [RecordingMatch],
+    expected_artist: Option<&str>,
+    expected_title: Option<&str>,
+) -> Option<&'a RecordingMatch> {
+    select_ranked_recording_matches(matches, expected_artist, expected_title, 1)
+        .into_iter()
+        .next()
+}
+
+/// Canonical release selector for `--per-track` mode (mixed playlists / loose tracks):
+/// - Rejects releases whose `album_artist` contradicts `expected_artist` (never picks a random artist's album).
+/// - Deterministically breaks ties when tied top candidates are official editions of the **same** album
+///   (same `release_group_mbid` or same normalized title + artist): earliest/most complete date -> US/XW/GB/BR -> score.
+/// - Still returns `Ambiguous` when genuinely different albums tie or confidence is too low ("canonical or nothing").
+pub fn select_canonical_release_for_track(
+    candidates: &[ReleaseCandidate],
+    confidence_threshold: f64,
+    expected_artist: Option<&str>,
+) -> CanonicalDecision {
+    select_canonical_release_for_track_with_title(
+        candidates,
+        confidence_threshold,
+        expected_artist,
+        None,
+    )
+}
+
+/// Same as `select_canonical_release_for_track`, also penalizing releases where the matched
+/// track is an alternate version (live/demo/remix) when `expected_title` does not ask for one.
+pub fn select_canonical_release_for_track_with_title(
+    candidates: &[ReleaseCandidate],
+    confidence_threshold: f64,
+    expected_artist: Option<&str>,
+    expected_title: Option<&str>,
+) -> CanonicalDecision {
+    let norm_exp_artist = expected_artist
+        .map(normalize_title)
+        .filter(|s| s.len() >= 2);
+    let norm_exp_title = expected_title.map(normalize_title).filter(|s| s.len() >= 2);
+    let exp_wants_alt = expected_title.is_some_and(is_alternate_version_title);
+
+    // Filter out releases whose album_artist contradicts the track's known artist
+    let filtered: Vec<ReleaseCandidate> = if let Some(ref exp_a) = norm_exp_artist {
+        candidates
+            .iter()
+            .filter(|c| {
+                let aa = normalize_title(&c.album_artist);
+                !aa.is_empty() && artists_compatible(exp_a, &aa)
+            })
+            .cloned()
+            .collect()
+    } else {
+        candidates.to_vec()
+    };
+
+    if filtered.is_empty() {
+        return CanonicalDecision::None {
+            reason: "No canonical studio album matching the track's artist was found.".to_string(),
+        };
+    }
+
+    let earliest_official_year = filtered
+        .iter()
+        .filter(|c| {
+            c.status
+                .as_deref()
+                .map(|s| s.eq_ignore_ascii_case("official"))
+                .unwrap_or(false)
+                && !c.is_penalized_source()
+        })
+        .filter_map(ReleaseCandidate::canonical_year)
+        .min();
+
+    let mut scored: Vec<ScoredCandidate> = filtered
+        .iter()
+        .map(|c| {
+            let mut sc = score_candidate(c, earliest_official_year);
+            if !exp_wants_alt
+                && let Some(ref et) = norm_exp_title
+                && let Some(matching_track) = c
+                    .tracks
+                    .iter()
+                    .find(|t| titles_compatible(et, &normalize_title(&t.title)))
+                && is_alternate_version_title(&matching_track.title)
+            {
+                sc.score -= 120;
+                sc.reasons
+                    .push("-120 alternate version track (live/demo/remix)".into());
+            }
+            sc
+        })
+        .collect();
+
+    scored.sort_by(|a, b| {
+        b.score
+            .cmp(&a.score)
+            .then_with(|| compare_edition_preference(&a.candidate, &b.candidate))
+    });
+
+    let best = &scored[0];
+
+    if best.candidate.is_penalized_source() || best.score < 80 {
+        return CanonicalDecision::Ambiguous {
+            candidates: scored,
+            reason: "No clean official studio album found; skipped.".to_string(),
+        };
+    }
+
+    if best.candidate.match_confidence < confidence_threshold || best.candidate.from_text_fallback {
+        let reason = format!(
+            "Confidence too low for automatic tagging ({:.0}%{}).",
+            best.candidate.match_confidence * 100.0,
+            if best.candidate.from_text_fallback {
+                ", text fallback"
+            } else {
+                ""
+            }
+        );
+        return CanonicalDecision::Ambiguous {
+            candidates: scored,
+            reason,
+        };
+    }
+
+    // Check if any close runner-up is a genuinely DIFFERENT album.
+    // Same-album editions (US vs GB, 1986 vs 1986-08) are broken deterministically above.
+    let conflicting_reason = scored
+        .iter()
+        .skip(1)
+        .find(|other| {
+            (best.score - other.score) < MIN_SCORE_MARGIN
+                && !other.candidate.is_penalized_source()
+                && !same_album_edition(&best.candidate, &other.candidate)
+        })
+        .map(|second| {
+            format!(
+                "Close tie between different albums '{}' ({}) and '{}' ({}).",
+                best.candidate.title, best.score, second.candidate.title, second.score
+            )
+        });
+
+    if let Some(reason) = conflicting_reason {
+        return CanonicalDecision::Ambiguous {
+            candidates: scored,
+            reason,
+        };
+    }
+
+    let chosen = scored.remove(0);
+    CanonicalDecision::Selected {
+        chosen: Box::new(chosen),
+        alternatives: scored,
+    }
+}
+
+fn same_album_edition(a: &ReleaseCandidate, b: &ReleaseCandidate) -> bool {
+    if !a.release_group_mbid.is_empty()
+        && !b.release_group_mbid.is_empty()
+        && a.release_group_mbid == b.release_group_mbid
+    {
+        return true;
+    }
+    normalize_title(&a.title) == normalize_title(&b.title)
+        && normalize_title(&a.album_artist) == normalize_title(&b.album_artist)
+}
+
+fn compare_edition_preference(a: &ReleaseCandidate, b: &ReleaseCandidate) -> std::cmp::Ordering {
+    let ay = a.release_year().unwrap_or(u32::MAX);
+    let by = b.release_year().unwrap_or(u32::MAX);
+    ay.cmp(&by)
+        .then_with(|| {
+            // Within the same year, prefer fuller date (YYYY-MM-DD > YYYY-MM > YYYY) and earlier date
+            let ad = a.date.as_deref().unwrap_or("9999-99-99");
+            let bd = b.date.as_deref().unwrap_or("9999-99-99");
+            bd.len().cmp(&ad.len()).then_with(|| ad.cmp(bd))
+        })
+        .then_with(|| {
+            country_priority(a.country.as_deref()).cmp(&country_priority(b.country.as_deref()))
+        })
+        .then_with(|| a.release_mbid.cmp(&b.release_mbid))
+}
+
+fn country_priority(country: Option<&str>) -> u8 {
+    match country {
+        Some("US") => 0,
+        Some("XW") => 1,
+        Some("GB") => 2,
+        Some("BR") => 3,
+        Some(_) => 4,
+        None => 5,
+    }
+}
+
+fn is_generic_track_name(norm: &str) -> bool {
+    let words: Vec<&str> = norm.split_whitespace().collect();
+    if words.is_empty() {
+        return true;
+    }
+    matches!(
+        words[0],
+        "track" | "audio" | "song" | "untitled" | "demo" | "cdtrack"
+    ) && words.len() <= 2
+}
+
+pub(crate) fn artists_compatible(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    if a == b || a.contains(b) || b.contains(a) {
+        return true;
+    }
+    let a_compact: String = a.chars().filter(|c| !c.is_whitespace()).collect();
+    let b_compact: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+    if a_compact.len() >= 3
+        && b_compact.len() >= 3
+        && (a_compact == b_compact
+            || a_compact.contains(&b_compact)
+            || b_compact.contains(&a_compact))
+    {
+        return true;
+    }
+    // Check significant token overlap (handles "Artist feat. X" vs "Artist")
+    let a_tokens: HashSet<&str> = a.split_whitespace().filter(|w| w.len() >= 3).collect();
+    let b_tokens: HashSet<&str> = b.split_whitespace().filter(|w| w.len() >= 3).collect();
+    !a_tokens.is_empty()
+        && !b_tokens.is_empty()
+        && a_tokens.intersection(&b_tokens).next().is_some()
+}
+
+pub(crate) fn titles_compatible(a: &str, b: &str) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return true;
+    }
+    if a == b || (a.len() >= 4 && b.len() >= 4 && (a.contains(b) || b.contains(a))) {
+        return true;
+    }
+    let a_compact: String = a.chars().filter(|c| !c.is_whitespace()).collect();
+    let b_compact: String = b.chars().filter(|c| !c.is_whitespace()).collect();
+    if a_compact.len() >= 4
+        && b_compact.len() >= 4
+        && (a_compact == b_compact
+            || a_compact.contains(&b_compact)
+            || b_compact.contains(&a_compact))
+    {
+        return true;
+    }
+    let a_tokens: HashSet<&str> = a.split_whitespace().filter(|w| w.len() >= 3).collect();
+    let b_tokens: HashSet<&str> = b.split_whitespace().filter(|w| w.len() >= 3).collect();
+    if a_tokens.is_empty() || b_tokens.is_empty() {
+        return a == b;
+    }
+    let overlap = a_tokens.intersection(&b_tokens).count();
+    let min_len = a_tokens.len().min(b_tokens.len());
+    overlap * 2 >= min_len && overlap >= 1
+}
+
 /// Input file with its current tag snapshot and optional recognized recording MBID.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LocalTrackInput {
@@ -376,9 +862,73 @@ pub struct LocalTrackInput {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct FileTagPlan {
     pub path: PathBuf,
+    #[serde(default)]
     pub before: TagSnapshot,
     pub after: TagSnapshot,
+    #[serde(default)]
     pub matched_by: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_art_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_group_mbid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proposed_filename: Option<String>,
+}
+
+/// Format a safe, clean filename (`"{artist} - {title}.{ext}"`) from canonical tags.
+/// Strips forbidden filesystem characters, collapses whitespace, and refuses traversal (`..`).
+pub fn format_clean_filename(
+    snap: &TagSnapshot,
+    original_path: &std::path::Path,
+) -> Option<String> {
+    let title = snap
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let raw_stem = match snap
+        .artist
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(artist) => format!("{artist} - {title}"),
+        None => title.to_string(),
+    };
+    let clean_stem = sanitize_filename_component(&raw_stem)?;
+    let ext = original_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.trim().to_ascii_lowercase())
+        .filter(|e| !e.is_empty() && e.chars().all(|c| c.is_ascii_alphanumeric()));
+
+    Some(match ext {
+        Some(ext) => format!("{clean_stem}.{ext}"),
+        None => clean_stem,
+    })
+}
+
+/// Sanitize a single filename basename component (never allows path separators or `..`).
+pub fn sanitize_filename_component(raw: &str) -> Option<String> {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => out.push(' '),
+            c if c.is_control() => {}
+            c => out.push(c),
+        }
+    }
+    let collapsed = out
+        .replace("..", " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    let trimmed = collapsed.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
 }
 
 /// Missing track from the chosen canonical release.
@@ -389,16 +939,95 @@ pub struct MissingTrack {
     pub title: String,
 }
 
+/// Unify `cover_art_url` across tracks that share the same normalized `(album_artist, album)`
+/// so two songs from the same album (e.g. *Thriller*) always embed the exact same cover image
+/// even when matched from different releases or providers.
+pub fn unify_album_cover_urls(plan: &mut AlbumTagPlan) {
+    let mut best_by_album = std::collections::HashMap::<(String, String), (u8, String)>::new();
+
+    let url_rank = |url: &str| -> u8 {
+        if url.contains("mzstatic.com") {
+            3
+        } else if url.contains("dzcdn.net") {
+            2
+        } else if url.contains("coverartarchive.org") {
+            1
+        } else {
+            0
+        }
+    };
+
+    for fp in &plan.file_plans {
+        let Some(ref url) = fp.cover_art_url else {
+            continue;
+        };
+        if url.trim().is_empty() {
+            continue;
+        }
+        let album = fp
+            .after
+            .album
+            .as_deref()
+            .map(normalize_title)
+            .unwrap_or_default();
+        if album.is_empty() {
+            continue;
+        }
+        let artist = fp
+            .after
+            .album_artist
+            .as_deref()
+            .or(fp.after.artist.as_deref())
+            .map(normalize_title)
+            .unwrap_or_default();
+        let rank = url_rank(url);
+        let key = (artist, album);
+        match best_by_album.get(&key) {
+            Some((existing_rank, _)) if *existing_rank >= rank => {}
+            _ => {
+                best_by_album.insert(key, (rank, url.clone()));
+            }
+        }
+    }
+
+    for fp in &mut plan.file_plans {
+        let album = fp
+            .after
+            .album
+            .as_deref()
+            .map(normalize_title)
+            .unwrap_or_default();
+        if album.is_empty() {
+            continue;
+        }
+        let artist = fp
+            .after
+            .album_artist
+            .as_deref()
+            .or(fp.after.artist.as_deref())
+            .map(normalize_title)
+            .unwrap_or_default();
+        if let Some((_, canonical_url)) = best_by_album.get(&(artist, album)) {
+            fp.cover_art_url = Some(canonical_url.clone());
+        }
+    }
+}
+
 /// Complete album unification plan for a folder or collection.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct AlbumTagPlan {
     pub release_mbid: String,
+    #[serde(default)]
     pub release_group_mbid: String,
+    #[serde(default)]
     pub album_title: String,
+    #[serde(default)]
     pub album_artist: String,
     pub year: Option<u32>,
     pub file_plans: Vec<FileTagPlan>,
+    #[serde(default)]
     pub unmatched_files: Vec<PathBuf>,
+    #[serde(default)]
     pub missing_tracks: Vec<MissingTrack>,
     pub cover_art_url: Option<String>,
     #[serde(default)]
@@ -451,11 +1080,15 @@ pub fn unify_album(
                     has_cover: cover_art_url.is_some() || file.current_tags.has_cover,
                     cover_summary: file.current_tags.cover_summary.clone(),
                 };
+                let proposed_filename = format_clean_filename(&after, &file.path);
                 file_plans.push(FileTagPlan {
                     path: file.path.clone(),
                     before: file.current_tags.clone(),
                     after,
                     matched_by,
+                    cover_art_url: cover_art_url.clone(),
+                    release_group_mbid: Some(release.release_group_mbid.clone()),
+                    proposed_filename,
                 });
             }
             None => {
@@ -490,21 +1123,22 @@ pub fn unify_album(
     }
 }
 
+/// Build a canonical `FileTagPlan` for a single track against its chosen canonical release
+/// (used in `--per-track` mode for mixed playlists / loose tracks).
+pub fn build_single_track_plan(
+    file: &LocalTrackInput,
+    release: &ReleaseCandidate,
+    cover_art_url: Option<String>,
+) -> Option<FileTagPlan> {
+    let plan = unify_album(std::slice::from_ref(file), release, cover_art_url);
+    plan.file_plans.into_iter().next()
+}
+
 fn find_matching_track(
     file: &LocalTrackInput,
     tracks: &[ReleaseTrack],
     used: &HashSet<usize>,
 ) -> Option<(usize, String)> {
-    // 1. Exact recording MBID match
-    if let Some(ref mbid) = file.recording_mbid
-        && let Some((idx, _)) = tracks
-            .iter()
-            .enumerate()
-            .find(|(i, t)| !used.contains(i) && t.recording_mbid == *mbid)
-    {
-        return Some((idx, "recording_mbid".to_string()));
-    }
-
     // Extract cleaned artist & title from filename (handles yt-dlp `_` and video suffixes)
     let stem = file
         .path
@@ -529,7 +1163,7 @@ fn find_matching_track(
             return true;
         }
         let ta = normalize_title(track_artist);
-        ta.is_empty() || fa == &ta || fa.contains(&ta) || ta.contains(fa)
+        ta.is_empty() || artists_compatible(fa, &ta)
     };
 
     // Candidate title strings: existing tag title first, then cleaned filename title
@@ -552,15 +1186,45 @@ fn find_matching_track(
         title_candidates.push(norm_inferred);
     }
 
-    // 2. Normalized title match (exact first, then safe substring; prefers duration within 5s)
+    let descriptive_titles: Vec<&String> = title_candidates
+        .iter()
+        .filter(|t| t.len() >= 3 && !is_generic_track_name(t))
+        .collect();
+
+    // 1. Exact recording MBID match — still sanity-checked against descriptive artist/title
+    // so a false-positive AcoustID fingerprint never tags "Billie Jean" as "Viet Nam".
+    if let Some(ref mbid) = file.recording_mbid
+        && let Some((idx, tr)) = tracks
+            .iter()
+            .enumerate()
+            .find(|(i, t)| !used.contains(i) && t.recording_mbid == *mbid)
+    {
+        let artist_ok = artist_compatible(&tr.artist);
+        let title_ok = descriptive_titles.is_empty()
+            || descriptive_titles
+                .iter()
+                .any(|dt| titles_compatible(dt, &normalize_title(&tr.title)));
+        if artist_ok && title_ok {
+            return Some((idx, "recording_mbid".to_string()));
+        }
+    }
+
+    // 2. Normalized title match (exact first, then spaceless/substring; prefers duration within 5s)
     for norm_file in &title_candidates {
+        let compact_file: String = norm_file.chars().filter(|c| !c.is_whitespace()).collect();
         let mut exact_matches: Vec<usize> = tracks
             .iter()
             .enumerate()
             .filter(|(i, t)| {
-                !used.contains(i)
-                    && artist_compatible(&t.artist)
-                    && normalize_title(&t.title) == *norm_file
+                if used.contains(i) || !artist_compatible(&t.artist) {
+                    return false;
+                }
+                let nt = normalize_title(&t.title);
+                if nt == *norm_file {
+                    return true;
+                }
+                let ct: String = nt.chars().filter(|c| !c.is_whitespace()).collect();
+                compact_file.len() >= 4 && ct == compact_file
             })
             .map(|(i, _)| i)
             .collect();
@@ -586,7 +1250,7 @@ fn find_matching_track(
                     return false;
                 }
                 let norm_t = normalize_title(&t.title);
-                norm_t.len() >= 4 && (norm_file.contains(&norm_t) || norm_t.contains(norm_file))
+                norm_t.len() >= 4 && titles_compatible(norm_file, &norm_t)
             })
         {
             return Some((idx, "title".to_string()));
@@ -610,7 +1274,7 @@ fn find_matching_track(
     None
 }
 
-fn normalize_title(s: &str) -> String {
+pub(crate) fn normalize_title(s: &str) -> String {
     let stripped = s.trim().trim_start_matches(|c: char| {
         c.is_ascii_digit() || c == '.' || c == '-' || c == '_' || c == ' '
     });
@@ -618,7 +1282,8 @@ fn normalize_title(s: &str) -> String {
     for ch in stripped.chars() {
         match ch {
             '\'' | '\u{2019}' | '\u{2018}' | '`' => {} // drop apostrophes without splitting words
-            '_' | '-' | '/' | '.' | ':' => cleaned.push(' '),
+            '_' | '-' | '\u{2010}' | '\u{2011}' | '\u{2012}' | '\u{2013}' | '\u{2014}'
+            | '\u{2212}' | '/' | '.' | ':' => cleaned.push(' '),
             c if c.is_alphanumeric() || c.is_whitespace() => cleaned.push(c),
             _ => {}
         }

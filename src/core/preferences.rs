@@ -7,6 +7,52 @@ use serde::{Deserialize, Serialize};
 use crate::core::downloader::{AudioFormat, AudioQuality};
 use crate::core::splitter::SplitMode;
 
+/// Optional AI provider used ONLY on explicit user request for unmatched/ambiguous tracks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum AiProvider {
+    #[default]
+    None,
+    Opencode,
+    Antigravity,
+    Codex,
+    ClaudeCode,
+    Ollama,
+    Gemini,
+    OpenaiCompatible,
+    Acp,
+}
+
+impl AiProvider {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::None => "none",
+            Self::Opencode => "opencode",
+            Self::Antigravity => "antigravity",
+            Self::Codex => "codex",
+            Self::ClaudeCode => "claude-code",
+            Self::Ollama => "ollama",
+            Self::Gemini => "gemini",
+            Self::OpenaiCompatible => "openai-compatible",
+            Self::Acp => "acp",
+        }
+    }
+
+    pub fn next(self) -> Self {
+        match self {
+            Self::None => Self::Opencode,
+            Self::Opencode => Self::Antigravity,
+            Self::Antigravity => Self::Codex,
+            Self::Codex => Self::ClaudeCode,
+            Self::ClaudeCode => Self::Ollama,
+            Self::Ollama => Self::Gemini,
+            Self::Gemini => Self::OpenaiCompatible,
+            Self::OpenaiCompatible => Self::Acp,
+            Self::Acp => Self::None,
+        }
+    }
+}
+
 /// User preferences persisted in XDG config (`$XDG_CONFIG_HOME/chevelle/config.toml`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
@@ -34,6 +80,18 @@ pub struct Preferences {
     pub download_playlist_subfolder: bool,
     /// Optional browser name for `--cookies-from-browser` (only used when explicitly set by user).
     pub download_cookies_browser: Option<String>,
+    /// Optional AI Assist toggle (disabled by default; default flow is 100% deterministic).
+    pub ai_enabled: bool,
+    /// Optional AI provider (`none`, `openai-compatible`, `ollama`, `gemini`, `acp`).
+    pub ai_provider: AiProvider,
+    /// Optional AI base URL (e.g. `http://127.0.0.1:11434/v1` for Ollama).
+    pub ai_base_url: Option<String>,
+    /// Optional AI model name chosen by the user.
+    pub ai_model: Option<String>,
+    /// Optional AI API key (masked in UI, never logged or committed).
+    pub ai_api_key: Option<String>,
+    /// Optional official ACP command for stdio JSON-RPC providers.
+    pub ai_acp_command: Option<String>,
 }
 
 impl Default for Preferences {
@@ -55,6 +113,12 @@ impl Default for Preferences {
             download_skip_existing: true,
             download_playlist_subfolder: true,
             download_cookies_browser: None,
+            ai_enabled: false,
+            ai_provider: AiProvider::None,
+            ai_base_url: None,
+            ai_model: None,
+            ai_api_key: None,
+            ai_acp_command: None,
         }
     }
 }
