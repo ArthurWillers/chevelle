@@ -16,8 +16,8 @@ use crate::core::metadata::canonical::{
     select_ranked_recording_matches, unify_album,
 };
 use crate::core::metadata::provider::{
-    OnlineMetadataClient, RecordingMatch, cover_art_archive_url, find_fpcalc,
-    fpcalc_missing_warning, parse_filename_query, run_fpcalc,
+    OnlineMetadataClient, RecordingMatch, find_fpcalc, fpcalc_missing_warning,
+    parse_filename_query, run_fpcalc,
 };
 use crate::core::metadata::tagger::{TagSnapshot, TagState, read_tag_snapshot};
 use crate::core::splitter::{Splitter, find_audio_files};
@@ -162,9 +162,27 @@ pub async fn identify_target(
     // If user explicitly picked a release MBID (e.g. resolving an ambiguity), fetch & unify directly.
     if let Some(mbid) = explicit_release_mbid {
         if let Some(release) = client.fetch_release_details(mbid, 1.0, false).await? {
-            let cover_url = Some(cover_art_archive_url(&release.release_mbid));
-            let plan = unify_album(&local_inputs, &release, cover_url);
-            let scored = canonical::score_candidate(&release, release.release_year());
+            let resolved_cover = client
+                .resolve_validated_cover(
+                    &release.release_mbid,
+                    &release.release_group_mbid,
+                    &[],
+                    Some(&release.album_artist),
+                    Some(&release.title),
+                )
+                .await;
+            let cover_url = resolved_cover.as_ref().map(|c| c.url.clone());
+            let mut plan = unify_album(&local_inputs, &release, cover_url);
+            if let Some(ref rc) = resolved_cover {
+                plan.cover_source = Some(rc.source.clone());
+                for fp in &mut plan.file_plans {
+                    fp.cover_source = Some(rc.source.clone());
+                }
+            }
+            let mut scored = canonical::score_candidate(&release, release.release_year());
+            if let Some(ref rc) = resolved_cover {
+                scored.cover_url = rc.url.clone();
+            }
             return Ok(IdentifyReport {
                 target: target.to_path_buf(),
                 fpcalc_available,
@@ -297,12 +315,40 @@ pub async fn identify_target(
     }
 
     let candidates: Vec<ReleaseCandidate> = candidate_map.into_values().collect();
-    let decision = select_canonical_release(&candidates, DEFAULT_CONFIDENCE_THRESHOLD);
+    let mut decision = select_canonical_release(&candidates, DEFAULT_CONFIDENCE_THRESHOLD);
 
-    let plan = match &decision {
-        CanonicalDecision::Selected { chosen, .. } => {
-            let cover_url = Some(cover_art_archive_url(&chosen.candidate.release_mbid));
-            Some(unify_album(&local_inputs, &chosen.candidate, cover_url))
+    let plan = match &mut decision {
+        CanonicalDecision::Selected {
+            chosen,
+            alternatives,
+        } => {
+            let alt_same_rg: Vec<String> = alternatives
+                .iter()
+                .filter(|a| {
+                    !chosen.candidate.release_group_mbid.is_empty()
+                        && a.candidate.release_group_mbid == chosen.candidate.release_group_mbid
+                })
+                .map(|a| a.candidate.release_mbid.clone())
+                .collect();
+            let resolved_cover = client
+                .resolve_validated_cover(
+                    &chosen.candidate.release_mbid,
+                    &chosen.candidate.release_group_mbid,
+                    &alt_same_rg,
+                    Some(&chosen.candidate.album_artist),
+                    Some(&chosen.candidate.title),
+                )
+                .await;
+            let cover_url = resolved_cover.as_ref().map(|c| c.url.clone());
+            let mut plan = unify_album(&local_inputs, &chosen.candidate, cover_url);
+            if let Some(ref rc) = resolved_cover {
+                chosen.cover_url = rc.url.clone();
+                plan.cover_source = Some(rc.source.clone());
+                for fp in &mut plan.file_plans {
+                    fp.cover_source = Some(rc.source.clone());
+                }
+            }
+            Some(plan)
         }
         _ => None,
     };
@@ -375,6 +421,7 @@ where
     let mut file_plans = Vec::new();
     let mut unmatched_files = Vec::new();
     let mut first_cover_url: Option<String> = None;
+    let mut first_cover_source: Option<String> = None;
     let mut first_chosen: Option<canonical::ScoredCandidate> = None;
     let mut acoustid_fatal_failed = false;
 
@@ -523,14 +570,44 @@ where
             matched_artist.as_deref(),
             Some(&expected_title),
         ) {
-            CanonicalDecision::Selected { chosen, .. } => {
-                let cover = Some(cover_art_archive_url(&chosen.candidate.release_mbid));
-                if let Some(fp) = build_single_track_plan(input, &chosen.candidate, cover.clone()) {
+            CanonicalDecision::Selected {
+                chosen,
+                alternatives,
+            } => {
+                let alt_same_rg: Vec<String> = alternatives
+                    .iter()
+                    .filter(|a| {
+                        !chosen.candidate.release_group_mbid.is_empty()
+                            && a.candidate.release_group_mbid == chosen.candidate.release_group_mbid
+                    })
+                    .map(|a| a.candidate.release_mbid.clone())
+                    .collect();
+                let resolved_cover = client
+                    .resolve_validated_cover(
+                        &chosen.candidate.release_mbid,
+                        &chosen.candidate.release_group_mbid,
+                        &alt_same_rg,
+                        Some(&chosen.candidate.album_artist),
+                        Some(&chosen.candidate.title),
+                    )
+                    .await;
+                let cover = resolved_cover.as_ref().map(|c| c.url.clone());
+                if let Some(mut fp) =
+                    build_single_track_plan(input, &chosen.candidate, cover.clone())
+                {
+                    if let Some(ref rc) = resolved_cover {
+                        fp.cover_source = Some(rc.source.clone());
+                    }
                     if first_cover_url.is_none() {
                         first_cover_url = cover;
+                        first_cover_source = fp.cover_source.clone();
                     }
                     if first_chosen.is_none() {
-                        first_chosen = Some(*chosen);
+                        let mut c = *chosen;
+                        if let Some(ref rc) = resolved_cover {
+                            c.cover_url = rc.url.clone();
+                        }
+                        first_chosen = Some(c);
                     }
                     file_plans.push(fp);
                 } else {
@@ -583,6 +660,7 @@ where
                         );
                         if first_cover_url.is_none() {
                             first_cover_url = fp.cover_art_url.clone();
+                            first_cover_source = fp.cover_source.clone();
                         }
                         file_plans.push(fp);
                         matched_fallback = true;
@@ -627,6 +705,7 @@ where
         unmatched_files,
         missing_tracks: Vec::new(),
         cover_art_url: first_cover_url,
+        cover_source: first_cover_source,
         musicbrainz_url: String::new(),
     };
     canonical::unify_album_cover_urls(&mut plan);

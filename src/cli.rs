@@ -128,15 +128,17 @@ impl From<CliUsbCapacity> for UsbCapacity {
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub enum CliUsbLayout {
-    Flat,
+    ByArtistAlbum,
     ByAlbum,
+    Flat,
 }
 
 impl From<CliUsbLayout> for UsbLayout {
     fn from(value: CliUsbLayout) -> Self {
         match value {
-            CliUsbLayout::Flat => UsbLayout::Flat,
+            CliUsbLayout::ByArtistAlbum => UsbLayout::ByArtistAlbum,
             CliUsbLayout::ByAlbum => UsbLayout::ByAlbum,
+            CliUsbLayout::Flat => UsbLayout::Flat,
         }
     }
 }
@@ -362,21 +364,21 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Plan how tracks in a folder will be organized for a USB pendrive (FAT32-safe names).
+    /// Plan how tracks in a folder will be organized for a car-stereo USB pendrive.
     PlanUsb {
         /// Folder containing audio files.
         path: PathBuf,
         /// USB capacity preset (4gb, 8gb, 16gb, 32gb, unlimited).
         #[arg(long, value_enum, default_value = "8gb")]
         capacity: CliUsbCapacity,
-        /// Folder layout strategy (flat or by-album).
-        #[arg(long, value_enum, default_value = "flat")]
+        /// Folder layout strategy (by-artist-album, by-album, or flat).
+        #[arg(long, value_enum, default_value = "by-artist-album")]
         layout: CliUsbLayout,
         /// Emit machine-readable JSON.
         #[arg(long)]
         json: bool,
     },
-    /// Export organized tracks directly to a USB pendrive folder (validates free space, never calls wodim).
+    /// Export organized tracks to a USB pendrive folder (validates free space and ensures embedded covers).
     ExportUsb {
         /// Folder containing audio files.
         path: PathBuf,
@@ -386,10 +388,34 @@ pub enum Command {
         /// USB capacity preset (4gb, 8gb, 16gb, 32gb, unlimited).
         #[arg(long, value_enum, default_value = "8gb")]
         capacity: CliUsbCapacity,
-        /// Folder layout strategy (flat or by-album).
-        #[arg(long, value_enum, default_value = "flat")]
+        /// Folder layout strategy (by-artist-album, by-album, or flat).
+        #[arg(long, value_enum, default_value = "by-artist-album")]
         layout: CliUsbLayout,
+        /// Skip online cover lookup for tracks missing embedded or folder cover art.
+        #[arg(long = "no-fetch-cover")]
+        no_fetch_cover: bool,
         /// Explicit confirmation required before copying files.
+        #[arg(long)]
+        confirm: bool,
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// List connected removable USB flash drives eligible for safe exFAT formatting (Linux).
+    UsbDevices {
+        /// Emit machine-readable JSON.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Format a verified removable USB flash drive as exFAT (requires explicit --confirm and device path).
+    FormatUsb {
+        /// Removable USB block device path (e.g. /dev/sdb1 — verified via lsblk).
+        #[arg(long)]
+        device: String,
+        /// exFAT volume label (max 11 ASCII characters, default: CHEVELLE).
+        #[arg(long, default_value = "CHEVELLE")]
+        label: String,
+        /// Explicit confirmation required before erasing and formatting the USB drive.
         #[arg(long)]
         confirm: bool,
         /// Emit machine-readable JSON.

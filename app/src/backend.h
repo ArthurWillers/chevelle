@@ -67,6 +67,7 @@ class Backend : public QObject {
     Q_PROPERTY(QStringList missingTracks READ missingTracks NOTIFY stateChanged)
     Q_PROPERTY(QString coverUrl READ coverUrl NOTIFY stateChanged)
     Q_PROPERTY(QString activeCoverUrl READ activeCoverUrl NOTIFY stateChanged)
+    Q_PROPERTY(QString activeCoverSource READ activeCoverSource NOTIFY stateChanged)
     Q_PROPERTY(QString activeMusicBrainzUrl READ activeMusicBrainzUrl NOTIFY stateChanged)
     Q_PROPERTY(QString albumTitle READ albumTitle NOTIFY stateChanged)
     Q_PROPERTY(QString albumArtist READ albumArtist NOTIFY stateChanged)
@@ -104,6 +105,7 @@ class Backend : public QObject {
     Q_PROPERTY(QString usbCapacity READ usbCapacity NOTIFY stateChanged)
     Q_PROPERTY(QString usbLayout READ usbLayout NOTIFY stateChanged)
     Q_PROPERTY(QVariantList usbEntries READ usbEntries NOTIFY stateChanged)
+    Q_PROPERTY(QVariantList usbDevices READ usbDevices NOTIFY stateChanged)
     Q_PROPERTY(double usbTotalMb READ usbTotalMb NOTIFY stateChanged)
     Q_PROPERTY(bool usbFits READ usbFits NOTIFY stateChanged)
     Q_PROPERTY(QString usbDest READ usbDest NOTIFY stateChanged)
@@ -184,6 +186,7 @@ public:
     QStringList missingTracks() const { return m_missingTracks; }
     QString coverUrl() const { return m_coverUrl; }
     QString activeCoverUrl() const;
+    QString activeCoverSource() const;
     QString activeMusicBrainzUrl() const;
     QString albumTitle() const { return m_albumTitle; }
     QString albumArtist() const { return m_albumArtist; }
@@ -219,6 +222,7 @@ public:
     QString usbCapacity() const { return m_usbCapacity; }
     QString usbLayout() const { return m_usbLayout; }
     QVariantList usbEntries() const { return m_usbEntries; }
+    QVariantList usbDevices() const { return m_usbDevices; }
     double usbTotalMb() const { return m_usbTotalMb; }
     bool usbFits() const { return m_usbFits; }
     QString usbDest() const { return m_usbDest; }
@@ -290,6 +294,8 @@ public:
     Q_INVOKABLE void cycleUsbCapacity();
     Q_INVOKABLE void toggleUsbLayout();
     Q_INVOKABLE void exportUsb(const QString &destDir);
+    Q_INVOKABLE void refreshUsbDevices();
+    Q_INVOKABLE void formatUsbExfat(const QString &device, const QString &label);
     Q_INVOKABLE void loadConfig();
     Q_INVOKABLE void discoverAiProviders();
     Q_INVOKABLE void saveConfig(const QVariantMap &values);
@@ -365,6 +371,7 @@ private:
     QString m_activeFixFilename;
     QStringList m_missingTracks;
     QString m_coverUrl;
+    QString m_coverSource;
     QString m_musicBrainzUrl;
     QString m_albumTitle;
     QString m_albumArtist;
@@ -394,8 +401,9 @@ private:
 
     QString m_targetMedia = QStringLiteral("cd");
     QString m_usbCapacity = QStringLiteral("8gb");
-    QString m_usbLayout = QStringLiteral("flat");
+    QString m_usbLayout = QStringLiteral("by-artist-album");
     QVariantList m_usbEntries;
+    QVariantList m_usbDevices;
     double m_usbTotalMb = 0.0;
     bool m_usbFits = true;
     QString m_usbDest;

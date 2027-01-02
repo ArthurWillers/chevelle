@@ -3,7 +3,9 @@ use std::path::PathBuf;
 
 use serde::{Deserialize, Serialize};
 
-use crate::core::metadata::provider::{RecordingMatch, parse_filename_query};
+use crate::core::metadata::provider::{
+    RecordingMatch, cover_source_from_url, parse_filename_query,
+};
 use crate::core::metadata::tagger::TagSnapshot;
 
 /// Default minimum confidence (0.0..=1.0) required to auto-select a canonical release.
@@ -79,9 +81,16 @@ pub fn has_compilation_title_pattern(title: &str) -> bool {
         "karaoke",
         "in the style of",
         "hits of",
+        "the hits",
+        "& hits",
+        "rock anthems",
+        "metal anthems",
+        "pop anthems",
+        "greatest ",
         "solid gold",
         "pure gold",
         "gold collection",
+        "re-recorded",
     ];
     if phrases.iter().any(|p| lower.contains(p)) {
         return true;
@@ -486,6 +495,9 @@ pub fn is_alternate_version_title(s: &str) -> bool {
         "extended mix",
     ];
     markers.iter().any(|m| lower.contains(m))
+        || lower.ends_with(" live")
+        || lower.starts_with("live ")
+        || lower.contains(" live ")
 }
 
 /// Rank and deduplicate `RecordingMatch` entries from AcoustID / MusicBrainz search results,
@@ -870,6 +882,8 @@ pub struct FileTagPlan {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cover_art_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub release_group_mbid: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proposed_filename: Option<String>,
@@ -943,12 +957,15 @@ pub struct MissingTrack {
 /// so two songs from the same album (e.g. *Thriller*) always embed the exact same cover image
 /// even when matched from different releases or providers.
 pub fn unify_album_cover_urls(plan: &mut AlbumTagPlan) {
-    let mut best_by_album = std::collections::HashMap::<(String, String), (u8, String)>::new();
+    let mut best_by_album =
+        std::collections::HashMap::<(String, String), (u8, String, Option<String>)>::new();
 
     let url_rank = |url: &str| -> u8 {
         if url.contains("mzstatic.com") {
-            3
+            4
         } else if url.contains("dzcdn.net") {
+            3
+        } else if url.contains("coverartarchive.org/release-group/") {
             2
         } else if url.contains("coverartarchive.org") {
             1
@@ -983,9 +1000,13 @@ pub fn unify_album_cover_urls(plan: &mut AlbumTagPlan) {
         let rank = url_rank(url);
         let key = (artist, album);
         match best_by_album.get(&key) {
-            Some((existing_rank, _)) if *existing_rank >= rank => {}
+            Some((existing_rank, _, _)) if *existing_rank >= rank => {}
             _ => {
-                best_by_album.insert(key, (rank, url.clone()));
+                let source = fp
+                    .cover_source
+                    .clone()
+                    .or_else(|| Some(cover_source_from_url(url)));
+                best_by_album.insert(key, (rank, url.clone(), source));
             }
         }
     }
@@ -1007,8 +1028,9 @@ pub fn unify_album_cover_urls(plan: &mut AlbumTagPlan) {
             .or(fp.after.artist.as_deref())
             .map(normalize_title)
             .unwrap_or_default();
-        if let Some((_, canonical_url)) = best_by_album.get(&(artist, album)) {
+        if let Some((_, canonical_url, canonical_source)) = best_by_album.get(&(artist, album)) {
             fp.cover_art_url = Some(canonical_url.clone());
+            fp.cover_source = canonical_source.clone();
         }
     }
 }
@@ -1030,6 +1052,8 @@ pub struct AlbumTagPlan {
     #[serde(default)]
     pub missing_tracks: Vec<MissingTrack>,
     pub cover_art_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cover_source: Option<String>,
     #[serde(default)]
     pub musicbrainz_url: String,
 }
@@ -1081,12 +1105,14 @@ pub fn unify_album(
                     cover_summary: file.current_tags.cover_summary.clone(),
                 };
                 let proposed_filename = format_clean_filename(&after, &file.path);
+                let cover_source = cover_art_url.as_deref().map(cover_source_from_url);
                 file_plans.push(FileTagPlan {
                     path: file.path.clone(),
                     before: file.current_tags.clone(),
                     after,
                     matched_by,
                     cover_art_url: cover_art_url.clone(),
+                    cover_source,
                     release_group_mbid: Some(release.release_group_mbid.clone()),
                     proposed_filename,
                 });
@@ -1109,6 +1135,7 @@ pub fn unify_album(
         })
         .collect();
 
+    let cover_source = cover_art_url.as_deref().map(cover_source_from_url);
     AlbumTagPlan {
         release_mbid: release.release_mbid.clone(),
         release_group_mbid: release.release_group_mbid.clone(),
@@ -1119,6 +1146,7 @@ pub fn unify_album(
         unmatched_files,
         missing_tracks,
         cover_art_url,
+        cover_source,
         musicbrainz_url: format!("https://musicbrainz.org/release/{}", release.release_mbid),
     }
 }

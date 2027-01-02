@@ -1,8 +1,8 @@
 [package]
 name = "chevelle"
-version = "0.2.0"
+version = "1.0.0"
 edition = "2024"
-description = "The Muscle Car of CD Burning — Linux TUI for mastering and burning Audio CDs"
+description = "The Muscle Car of CD Burning — Rust TUI & JSON CLI for tagging, mastering Audio CDs, and organizing car-stereo USB drives"
 license = "GPL-3.0-only"
 repository = "https://github.com/ArthurWillers/chevelle"
 readme = "README.md"
@@ -13,7 +13,6 @@ categories = ["command-line-utilities", "multimedia::audio"]
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.29"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-libc = "0.2"
 lofty = "0.22"
 ratatui = "0.29"
 ratatui-image = { version = "8.0", default-features = false, features = ["crossterm"] }
@@ -26,6 +25,9 @@ thiserror = "2.0"
 tokio = { version = "1.45", features = ["fs", "rt-multi-thread", "macros", "process", "io-util", "time", "sync"] }
 toml = "0.8"
 which = "7.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
 
 [dev-dependencies]
 tempfile = "3.19"

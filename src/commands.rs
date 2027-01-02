@@ -20,7 +20,10 @@ use crate::core::metadata::tagger::{
 use crate::core::metadata::{identify_per_track, identify_target, scan_collection};
 use crate::core::preferences::Preferences;
 use crate::core::splitter::{SplitMode, Splitter, find_audio_files, format_mm_ss};
-use crate::core::usb::{export_usb, plan_usb};
+use crate::core::usb::{
+    album_cover_key, export_usb_with_covers, format_usb_exfat, list_removable_usb_devices,
+    plan_usb, prepare_car_cover_jpeg,
+};
 
 #[derive(Debug, Serialize)]
 struct DiscPlanEntry {
@@ -409,31 +412,72 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
                     album_plan.release_mbid == "per-track" || album_plan.release_mbid.is_empty();
                 if is_mixed {
                     for fp in &album_plan.file_plans {
+                        let mut loaded_for_url = false;
                         if let Some(ref url) = fp.cover_art_url
                             && !url.is_empty()
-                            && !covers_by_key.contains_key(url)
-                            && let Some(bytes) = client.fetch_cover_art_url(url).await
                         {
-                            covers_by_key.insert(url.clone(), bytes);
-                        } else if fp
-                            .cover_art_url
-                            .as_deref()
-                            .is_none_or(|u| !covers_by_key.contains_key(u))
-                            && let Some(ref rmbid) = fp.after.release_mbid
-                            && !rmbid.is_empty()
-                            && !covers_by_key.contains_key(rmbid)
-                        {
+                            if covers_by_key.contains_key(url) {
+                                loaded_for_url = true;
+                            } else if let Some(bytes) =
+                                client.fetch_validated_cover_art_url(url).await
+                            {
+                                covers_by_key.insert(url.clone(), bytes);
+                                loaded_for_url = true;
+                            }
+                        }
+                        if !loaded_for_url {
+                            let rmbid = fp.after.release_mbid.as_deref().unwrap_or("");
                             let rg = fp.release_group_mbid.as_deref().unwrap_or("");
-                            if let Some((bytes, _)) = client.fetch_cover_art(rmbid, rg).await {
-                                covers_by_key.insert(rmbid.clone(), bytes);
+                            let cache_key = fp
+                                .cover_art_url
+                                .as_deref()
+                                .filter(|u| !u.is_empty())
+                                .unwrap_or(rmbid);
+                            if !cache_key.is_empty()
+                                && !covers_by_key.contains_key(cache_key)
+                                && let Some(resolved) = client
+                                    .resolve_validated_cover(
+                                        rmbid,
+                                        rg,
+                                        &[],
+                                        fp.after
+                                            .album_artist
+                                            .as_deref()
+                                            .or(fp.after.artist.as_deref()),
+                                        fp.after.album.as_deref(),
+                                    )
+                                    .await
+                            {
+                                let bytes = match resolved.bytes {
+                                    Some(b) => Some(b),
+                                    None => {
+                                        client.fetch_validated_cover_art_url(&resolved.url).await
+                                    }
+                                };
+                                if let Some(bytes) = bytes {
+                                    covers_by_key.insert(cache_key.to_string(), bytes);
+                                }
                             }
                         }
                     }
                 } else {
-                    default_cover = client
-                        .fetch_cover_art(&album_plan.release_mbid, &album_plan.release_group_mbid)
-                        .await
-                        .map(|(bytes, _)| bytes);
+                    if let Some(ref url) = album_plan.cover_art_url
+                        && !url.is_empty()
+                    {
+                        default_cover = client.fetch_validated_cover_art_url(url).await;
+                    }
+                    if default_cover.is_none() {
+                        default_cover = client
+                            .resolve_validated_cover(
+                                &album_plan.release_mbid,
+                                &album_plan.release_group_mbid,
+                                &[],
+                                Some(&album_plan.album_artist),
+                                Some(&album_plan.album_title),
+                            )
+                            .await
+                            .and_then(|c| c.bytes);
+                    }
                 }
             }
 
@@ -890,6 +934,7 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
             dest,
             capacity,
             layout,
+            no_fetch_cover,
             confirm,
             json,
         } => {
@@ -902,15 +947,96 @@ pub async fn run_command(cmd: Command) -> Result<(), ChevelleError> {
             let files = find_audio_files(&path)?;
             let loaded = splitter.load_tracks(&files);
             let plan = plan_usb(&loaded.tracks, capacity.into(), layout.into());
-            let result = export_usb(&plan, &dest)?;
+
+            let mut extra_covers = std::collections::HashMap::<(String, String), Vec<u8>>::new();
+            if !no_fetch_cover {
+                let mut albums_missing_cover = Vec::<(String, String)>::new();
+                for entry in &plan.entries {
+                    if !entry.has_cover
+                        && let Some(key) =
+                            album_cover_key(entry.artist.as_deref(), entry.album.as_deref())
+                        && !albums_missing_cover.contains(&key)
+                    {
+                        albums_missing_cover.push(key);
+                    }
+                }
+                if !albums_missing_cover.is_empty()
+                    && let Ok(client) = OnlineMetadataClient::new(prefs.acoustid_api_key.clone())
+                {
+                    for (artist, album) in albums_missing_cover {
+                        if let Some(resolved) = client
+                            .resolve_validated_cover("", "", &[], Some(&artist), Some(&album))
+                            .await
+                        {
+                            let raw = match resolved.bytes {
+                                Some(b) => Some(b),
+                                None => client.fetch_validated_cover_art_url(&resolved.url).await,
+                            };
+                            if let Some(bytes) = raw {
+                                let prepared = prepare_car_cover_jpeg(&bytes).unwrap_or(bytes);
+                                extra_covers.insert((artist, album), prepared);
+                            }
+                        }
+                    }
+                }
+            }
+
+            let result = export_usb_with_covers(&plan, &dest, &extra_covers)?;
             if json {
                 print_json(&result)?;
             } else {
                 println!(
-                    "Exported {} file(s) ({:.1} MB) to {}",
+                    "Exported {} file(s) ({:.1} MB) to {} [covers: {} existing, {} embedded, {} missing]",
                     result.copied_files,
                     result.total_bytes as f64 / (1024.0 * 1024.0),
-                    result.dest_dir.display()
+                    result.dest_dir.display(),
+                    result.covers_already_present,
+                    result.covers_embedded,
+                    result.covers_missing,
+                );
+            }
+            Ok(())
+        }
+
+        Command::UsbDevices { json } => {
+            let devices = list_removable_usb_devices().await?;
+            if json {
+                print_json(&serde_json::json!({ "devices": devices }))?;
+            } else if devices.is_empty() {
+                println!("No removable USB flash drives detected.");
+            } else {
+                for d in &devices {
+                    let mps = if d.mountpoints.is_empty() {
+                        "unmounted".to_string()
+                    } else {
+                        d.mountpoints.join(", ")
+                    };
+                    println!(
+                        "  {} — {} ({}, {}, {})",
+                        d.device,
+                        d.model,
+                        d.size,
+                        d.fstype.as_deref().unwrap_or("unknown"),
+                        mps
+                    );
+                }
+            }
+            Ok(())
+        }
+
+        Command::FormatUsb {
+            device,
+            label,
+            confirm,
+            json,
+        } => {
+            let result = format_usb_exfat(&device, &label, confirm).await?;
+            if json {
+                print_json(&result)?;
+            } else {
+                println!(
+                    "Formatted {} ({}, {}) as {} (label: {}).",
+                    result.device, result.model, result.size, result.filesystem, result.label
                 );
             }
             Ok(())

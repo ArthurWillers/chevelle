@@ -1,4 +1,6 @@
+#[cfg(unix)]
 use std::ffi::CString;
+#[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -242,6 +244,7 @@ async fn wait_for_cancel(cancel_rx: &mut watch::Receiver<bool>) {
 }
 
 /// Return free bytes available to the current user on the filesystem containing `path`.
+#[cfg(unix)]
 fn available_disk_bytes(path: &Path) -> Result<u64, ChevelleError> {
     let c_path = CString::new(path.as_os_str().as_bytes())
         .map_err(|_| ChevelleError::InvalidArgument("Path contains interior NUL byte".into()))?;
@@ -252,4 +255,10 @@ fn available_disk_bytes(path: &Path) -> Result<u64, ChevelleError> {
         return Err(ChevelleError::Io(std::io::Error::last_os_error()));
     }
     Ok(buf.f_bavail * buf.f_frsize)
+}
+
+// shortcut: non-Unix skips pre-flight statvfs check; upgrade trigger if Windows WAV conversion needs strict space check.
+#[cfg(not(unix))]
+fn available_disk_bytes(_path: &Path) -> Result<u64, ChevelleError> {
+    Ok(u64::MAX)
 }

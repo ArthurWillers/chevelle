@@ -21,6 +21,22 @@ QString stripAnsiCodes(const QString &input) {
     return out;
 }
 
+QString coverSourceLabel(const QString &explicitSource, const QString &url) {
+    const QString cleaned = explicitSource.trimmed();
+    if (!cleaned.isEmpty())
+        return cleaned;
+    const QString lower = url.toLower();
+    if (lower.contains(QLatin1String("coverartarchive.org/release-group/")))
+        return QStringLiteral("Cover Art Archive (release-group)");
+    if (lower.contains(QLatin1String("coverartarchive.org/release/")))
+        return QStringLiteral("Cover Art Archive (release)");
+    if (lower.contains(QLatin1String("mzstatic.com")))
+        return QStringLiteral("iTunes");
+    if (lower.contains(QLatin1String("dzcdn.net")))
+        return QStringLiteral("Deezer");
+    return url.isEmpty() ? QString() : QStringLiteral("Official CDN");
+}
+
 QString sourceBadgeLabel(const QString &matchedBy) {
     if (matchedBy == QLatin1String("deezer_fallback"))
         return QStringLiteral("Deezer");
@@ -271,6 +287,7 @@ void Backend::openFolder(const QString &path) {
     m_unmatchedTrackRows.clear();
     m_missingTracks.clear();
     m_coverUrl.clear();
+    m_coverSource.clear();
     m_albumTitle.clear();
     m_albumArtist.clear();
     m_albumYear.clear();
@@ -395,6 +412,24 @@ QString Backend::activeCoverUrl() const {
         return m_coverUrl;
     if (m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size())
         return m_candidates[m_focusedCandidateIndex].toMap().value(QStringLiteral("coverUrl")).toString();
+    return {};
+}
+
+QString Backend::activeCoverSource() const {
+    if (m_focusedPreviewIndex >= 0 && m_focusedPreviewIndex < m_tagPreview.size()) {
+        const QVariantMap row = m_tagPreview[m_focusedPreviewIndex].toMap();
+        const QString cov = row.value(QStringLiteral("coverUrl")).toString();
+        const QString src = row.value(QStringLiteral("coverSource")).toString();
+        if (!src.isEmpty() || !cov.isEmpty())
+            return coverSourceLabel(src, cov);
+    }
+    if (!m_coverSource.isEmpty() || !m_coverUrl.isEmpty())
+        return coverSourceLabel(m_coverSource, m_coverUrl);
+    if (m_focusedCandidateIndex >= 0 && m_focusedCandidateIndex < m_candidates.size()) {
+        const QString cov = m_candidates[m_focusedCandidateIndex].toMap().value(QStringLiteral("coverUrl")).toString();
+        if (!cov.isEmpty())
+            return coverSourceLabel(QString(), cov);
+    }
     return {};
 }
 
@@ -699,8 +734,10 @@ void Backend::applyManualSearchResult(int resultIndex) {
     fp[QStringLiteral("before")] = beforeObj;
     fp[QStringLiteral("after")] = afterObj;
     fp[QStringLiteral("matched_by")] = QStringLiteral("manual_search");
-    if (!cover.isEmpty())
+    if (!cover.isEmpty()) {
         fp[QStringLiteral("cover_art_url")] = cover;
+        fp[QStringLiteral("cover_source")] = coverSourceLabel(QString(), cover);
+    }
     if (!r.value(QStringLiteral("release_group_mbid")).toString().isEmpty())
         fp[QStringLiteral("release_group_mbid")] = r.value(QStringLiteral("release_group_mbid")).toString();
     if (!proposed.isEmpty())
@@ -1284,6 +1321,7 @@ void Backend::handleIdentifyResult(const QJsonDocument &doc, const QString &err,
         m_unmatchedTrackRows.clear();
         m_missingTracks.clear();
         m_coverUrl.clear();
+        m_coverSource.clear();
         m_musicBrainzUrl.clear();
         m_albumTitle.clear();
         m_albumArtist.clear();
@@ -1303,6 +1341,7 @@ void Backend::handleIdentifyResult(const QJsonDocument &doc, const QString &err,
             const int yr = plan.value(QStringLiteral("year")).toInt();
             m_albumYear = yr > 0 ? QString::number(yr) : QString();
             m_coverUrl = plan.value(QStringLiteral("cover_art_url")).toString();
+            m_coverSource = coverSourceLabel(plan.value(QStringLiteral("cover_source")).toString(), m_coverUrl);
             m_musicBrainzUrl = plan.value(QStringLiteral("musicbrainz_url")).toString();
             if (m_musicBrainzUrl.isEmpty()) {
                 const QString rmbid = plan.value(QStringLiteral("release_mbid")).toString();
@@ -1354,8 +1393,10 @@ void Backend::handleIdentifyResult(const QJsonDocument &doc, const QString &err,
                         m_unmatchedFiles.removeAt(uIdx);
                 }
             }
-            if (m_coverUrl.isEmpty())
+            if (m_coverUrl.isEmpty()) {
                 m_coverUrl = plan.value(QStringLiteral("cover_art_url")).toString();
+                m_coverSource = coverSourceLabel(plan.value(QStringLiteral("cover_source")).toString(), m_coverUrl);
+            }
             m_albumTitle = QStringLiteral("Mixed Playlist (%1 tracks matched)").arg(m_filePlansJson.size());
         }
 
@@ -1420,7 +1461,9 @@ void Backend::rebuildTagPreview() {
                                               .arg(after.value(QStringLiteral("track_total")).toInt());
         row[QStringLiteral("matchedBy")] = matchedBy;
         row[QStringLiteral("sourceBadge")] = sourceBadgeLabel(matchedBy);
-        row[QStringLiteral("coverUrl")] = fp.value(QStringLiteral("cover_art_url")).toString();
+        const QString covUrl = fp.value(QStringLiteral("cover_art_url")).toString();
+        row[QStringLiteral("coverUrl")] = covUrl;
+        row[QStringLiteral("coverSource")] = coverSourceLabel(fp.value(QStringLiteral("cover_source")).toString(), covUrl);
         row[QStringLiteral("proposedFilename")] = fp.value(QStringLiteral("proposed_filename")).toString();
         row[QStringLiteral("groupKey")] = computePreviewGroupKey(after, m_previewGroupMode);
         preview.append(row);
@@ -2071,7 +2114,11 @@ void Backend::cycleUsbCapacity() {
 }
 
 void Backend::toggleUsbLayout() {
-    m_usbLayout = (m_usbLayout == QLatin1String("flat")) ? QStringLiteral("by-album") : QStringLiteral("flat");
+    static const QStringList layouts = {
+        QStringLiteral("by-artist-album"), QStringLiteral("by-album"), QStringLiteral("flat")
+    };
+    const int idx = layouts.indexOf(m_usbLayout);
+    m_usbLayout = layouts[(idx + 1) % layouts.size()];
     emit stateChanged();
     planUsb();
 }
@@ -2096,6 +2143,7 @@ void Backend::planUsb() {
                         const QJsonObject e = v.toObject();
                         QVariantMap row;
                         row[QStringLiteral("dest")] = e.value(QStringLiteral("relative_dest")).toString();
+                        row[QStringLiteral("hasCover")] = e.value(QStringLiteral("has_cover")).toBool(false);
                         row[QStringLiteral("sizeMb")] =
                             QString::number(e.value(QStringLiteral("size_bytes")).toDouble() / (1024.0 * 1024.0), 'f', 1) + QStringLiteral(" MB");
                         entries.append(row);
@@ -2122,9 +2170,69 @@ void Backend::exportUsb(const QString &destDir) {
                         return;
                     }
                     const QJsonObject obj = doc.object();
-                    m_statusMessage = QStringLiteral("Exported %1 track(s) to %2")
-                                          .arg(obj.value(QStringLiteral("copied_files")).toInt())
-                                          .arg(obj.value(QStringLiteral("dest_dir")).toString());
+                    const int copied = obj.value(QStringLiteral("copied_files")).toInt();
+                    const int embedded = obj.value(QStringLiteral("covers_embedded")).toInt();
+                    const int existing = obj.value(QStringLiteral("covers_already_present")).toInt();
+                    m_statusMessage = QStringLiteral("Exported %1 track(s) to %2 (%3 covers ok, %4 embedded)")
+                                          .arg(copied)
+                                          .arg(obj.value(QStringLiteral("dest_dir")).toString())
+                                          .arg(existing)
+                                          .arg(embedded);
+                });
+}
+
+void Backend::refreshUsbDevices() {
+    runCoreJson({QStringLiteral("usb-devices"), QStringLiteral("--json")},
+                [this](const QJsonDocument &doc, const QString &err) {
+                    if (!err.isEmpty()) {
+                        m_usbDevices.clear();
+                        m_statusMessage = cleanHumanMessage(err);
+                        return;
+                    }
+                    QVariantList list;
+                    for (const QJsonValue &v : doc.object().value(QStringLiteral("devices")).toArray()) {
+                        const QJsonObject d = v.toObject();
+                        QStringList mps;
+                        for (const QJsonValue &mv : d.value(QStringLiteral("mountpoints")).toArray()) {
+                            const QString s = mv.toString().trimmed();
+                            if (!s.isEmpty())
+                                mps.append(s);
+                        }
+                        QVariantMap row;
+                        row[QStringLiteral("device")] = d.value(QStringLiteral("device")).toString();
+                        row[QStringLiteral("model")] = d.value(QStringLiteral("model")).toString();
+                        row[QStringLiteral("size")] = d.value(QStringLiteral("size")).toString();
+                        row[QStringLiteral("fstype")] = d.value(QStringLiteral("fstype")).toString(QStringLiteral("unknown"));
+                        row[QStringLiteral("label")] = d.value(QStringLiteral("label")).toString();
+                        row[QStringLiteral("mountpoint")] = mps.isEmpty() ? QStringLiteral("unmounted") : mps.join(QStringLiteral(", "));
+                        list.append(row);
+                    }
+                    m_usbDevices = list;
+                });
+}
+
+void Backend::formatUsbExfat(const QString &device, const QString &label) {
+    const QString dev = device.trimmed();
+    const QString lbl = label.trimmed().isEmpty() ? QStringLiteral("CHEVELLE") : label.trimmed();
+    if (dev.isEmpty())
+        return;
+
+    m_statusMessage = QStringLiteral("Formatting %1 as exFAT...").arg(dev);
+    emit stateChanged();
+
+    runCoreJson({QStringLiteral("format-usb"), QStringLiteral("--device"), dev,
+                 QStringLiteral("--label"), lbl, QStringLiteral("--confirm"), QStringLiteral("--json")},
+                [this](const QJsonDocument &doc, const QString &err) {
+                    if (!err.isEmpty()) {
+                        m_statusMessage = cleanHumanMessage(err);
+                        return;
+                    }
+                    const QJsonObject obj = doc.object();
+                    m_statusMessage = QStringLiteral("Formatted %1 (%2) as exFAT (label: %3)")
+                                          .arg(obj.value(QStringLiteral("device")).toString())
+                                          .arg(obj.value(QStringLiteral("size")).toString())
+                                          .arg(obj.value(QStringLiteral("label")).toString());
+                    refreshUsbDevices();
                 });
 }
 

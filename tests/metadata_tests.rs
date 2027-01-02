@@ -662,6 +662,7 @@ fn test_per_track_mixed_playlist_plan_applies_distinct_albums_with_backup_and_un
         unmatched_files: Vec::new(),
         missing_tracks: Vec::new(),
         cover_art_url: None,
+        cover_source: None,
         musicbrainz_url: String::new(),
     };
 
@@ -1534,6 +1535,7 @@ fn test_unify_album_cover_urls_uses_one_cover_per_album() {
                 },
                 matched_by: "itunes_fallback".into(),
                 cover_art_url: Some("https://is1-ssl.mzstatic.com/thriller-a/600x600bb.jpg".into()),
+                cover_source: Some("iTunes".into()),
                 release_group_mbid: None,
                 proposed_filename: None,
             },
@@ -1549,6 +1551,7 @@ fn test_unify_album_cover_urls_uses_one_cover_per_album() {
                 },
                 matched_by: "recording_mbid".into(),
                 cover_art_url: Some("https://coverartarchive.org/release/rel-1/front-500".into()),
+                cover_source: Some("Cover Art Archive (release)".into()),
                 release_group_mbid: None,
                 proposed_filename: None,
             },
@@ -1556,6 +1559,7 @@ fn test_unify_album_cover_urls_uses_one_cover_per_album() {
         unmatched_files: vec![],
         missing_tracks: vec![],
         cover_art_url: None,
+        cover_source: None,
         musicbrainz_url: String::new(),
     };
 
@@ -1568,4 +1572,316 @@ fn test_unify_album_cover_urls_uses_one_cover_per_album() {
         plan.file_plans[0].cover_art_url.as_deref(),
         Some("https://is1-ssl.mzstatic.com/thriller-a/600x600bb.jpg")
     );
+    assert_eq!(plan.file_plans[1].cover_source.as_deref(), Some("iTunes"));
+}
+
+#[test]
+fn test_select_clean_caa_front_url_rejects_cassette_medium_photo_and_accepts_pure_front() {
+    use chevelle::core::metadata::provider::{cover_source_from_url, select_clean_caa_front_url};
+
+    // Real-world Helloween cassette photo metadata: types=["Front", "Medium"]
+    let cassette_caa = r#"{
+        "images": [{
+            "types": ["Front", "Medium"],
+            "front": true,
+            "back": false,
+            "comment": "",
+            "approved": true,
+            "image": "http://coverartarchive.org/release/4ec0dc7e-ab90-4550-9ea9-c75e43afd511/4458730954.jpg",
+            "thumbnails": {
+                "large": "http://coverartarchive.org/release/4ec0dc7e-ab90-4550-9ea9-c75e43afd511/4458730954-500.jpg"
+            }
+        }]
+    }"#;
+    assert_eq!(select_clean_caa_front_url(cassette_caa), None);
+
+    // Suspicious photo comment is also rejected
+    let photo_comment_caa = r#"{
+        "images": [{
+            "types": ["Front"],
+            "front": true,
+            "approved": true,
+            "comment": "phone photo on table",
+            "image": "https://coverartarchive.org/release/rel-1/1.jpg",
+            "thumbnails": { "500": "https://coverartarchive.org/release/rel-1/1-500.jpg" }
+        }]
+    }"#;
+    assert_eq!(select_clean_caa_front_url(photo_comment_caa), None);
+
+    // Official release-group pure Front is accepted and normalized to HTTPS
+    let rg_caa = r#"{
+        "images": [{
+            "types": ["Front"],
+            "front": true,
+            "approved": true,
+            "comment": "",
+            "image": "http://coverartarchive.org/release/e4f30cc4/16699021554.jpg",
+            "thumbnails": {
+                "500": "http://coverartarchive.org/release/e4f30cc4/16699021554-500.jpg"
+            }
+        }]
+    }"#;
+    let picked = select_clean_caa_front_url(rg_caa).unwrap();
+    assert_eq!(
+        picked,
+        "https://coverartarchive.org/release/e4f30cc4/16699021554-500.jpg"
+    );
+    assert_eq!(
+        cover_source_from_url("https://coverartarchive.org/release-group/rg-1/front-500"),
+        "Cover Art Archive (release-group)"
+    );
+    assert_eq!(
+        cover_source_from_url("https://is1-ssl.mzstatic.com/foo/600x600bb.jpg"),
+        "iTunes"
+    );
+    assert_eq!(
+        cover_source_from_url("https://cdn-images.dzcdn.net/images/cover/abc/500x500.jpg"),
+        "Deezer"
+    );
+}
+
+#[test]
+fn test_assess_cover_image_filters_non_square_low_res_camera_exif_and_letterbox() {
+    use chevelle::core::metadata::provider::{CoverQuality, assess_cover_image};
+
+    let encode_png = |img: image::RgbImage| -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgb8(img)
+            .write_to(&mut out, image::ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    };
+
+    // 1. Clean 500x500 textured artwork -> Accepted
+    let mut good = image::RgbImage::new(500, 500);
+    for (x, y, px) in good.enumerate_pixels_mut() {
+        *px = image::Rgb([
+            ((x * 3) % 256) as u8,
+            ((y * 5) % 256) as u8,
+            ((x + y) % 256) as u8,
+        ]);
+    }
+    assert!(matches!(
+        assess_cover_image(&encode_png(good)),
+        CoverQuality::Accepted {
+            width: 500,
+            height: 500
+        }
+    ));
+
+    // 2. Non-square cassette photo dimensions (500x418 -> 1.20:1) -> Rejected
+    let non_square = image::RgbImage::from_pixel(500, 418, image::Rgb([120, 80, 40]));
+    assert!(matches!(
+        assess_cover_image(&encode_png(non_square)),
+        CoverQuality::Rejected { .. }
+    ));
+
+    // 3. Low resolution (180x180) -> Rejected
+    let low_res = image::RgbImage::from_pixel(180, 180, image::Rgb([90, 90, 90]));
+    assert!(matches!(
+        assess_cover_image(&encode_png(low_res)),
+        CoverQuality::Rejected { .. }
+    ));
+
+    // 4. Letterboxed photo (uniform gray top/bottom strips >=12%, high-contrast center & sides) -> Rejected
+    let mut letterbox = image::RgbImage::new(500, 500);
+    for (x, y, px) in letterbox.enumerate_pixels_mut() {
+        if !(75..425).contains(&y) {
+            *px = image::Rgb([220, 220, 220]);
+        } else {
+            let v = if ((x / 10) + (y / 10)) % 2 == 0 {
+                20
+            } else {
+                200
+            };
+            *px = image::Rgb([v, (v / 2), 255 - v]);
+        }
+    }
+    assert!(matches!(
+        assess_cover_image(&encode_png(letterbox)),
+        CoverQuality::Rejected { .. }
+    ));
+
+    // 5. Minimalist solid-color square cover (e.g. Black Album / White Album) -> Accepted (no false positive)
+    let minimalist = image::RgbImage::from_pixel(500, 500, image::Rgb([10, 10, 10]));
+    assert!(matches!(
+        assess_cover_image(&encode_png(minimalist)),
+        CoverQuality::Accepted { .. }
+    ));
+
+    // 6. JPEG containing phone camera EXIF APP1 segment -> Rejected
+    let mut jpg_bytes = Vec::new();
+    let mut cur = std::io::Cursor::new(&mut jpg_bytes);
+    image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+        500,
+        500,
+        image::Rgb([40, 80, 120]),
+    ))
+    .write_to(&mut cur, image::ImageFormat::Jpeg)
+    .unwrap();
+    let exif_payload = b"Exif\0\0Apple iPhone 15 Pro";
+    let seg_len = (exif_payload.len() + 2) as u16;
+    let mut with_exif = Vec::new();
+    with_exif.extend_from_slice(&jpg_bytes[..2]); // SOI
+    with_exif.extend_from_slice(&[0xFF, 0xE1]); // APP1
+    with_exif.extend_from_slice(&seg_len.to_be_bytes());
+    with_exif.extend_from_slice(exif_payload);
+    with_exif.extend_from_slice(&jpg_bytes[2..]);
+    assert!(matches!(
+        assess_cover_image(&with_exif),
+        CoverQuality::Rejected { .. }
+    ));
+}
+
+#[test]
+fn test_false_canonical_compilations_live_and_singles_are_penalized() {
+    use chevelle::core::metadata::canonical::is_alternate_version_title;
+    use chevelle::core::metadata::provider::score_search_track_result;
+
+    // Live album title like "High Live" is detected as alternate version
+    assert!(is_alternate_version_title("High Live"));
+    assert!(has_compilation_title_pattern("Greatest Kiss"));
+    assert!(has_compilation_title_pattern("Smashes, Thrashes & Hits"));
+    assert!(has_compilation_title_pattern("Modern Talking - The Hits"));
+    assert!(has_compilation_title_pattern("Hard Rock Anthems"));
+    // Real studio album with "Ultimate" still allowed
+    assert!(!has_compilation_title_pattern("The Ultimate Sin"));
+
+    let studio_score = score_search_track_result(
+        "Even Flow",
+        "Pearl Jam",
+        "Ten",
+        "Pearl Jam",
+        Some(1991),
+        Some("Pearl Jam Even Flow"),
+        Some("Pearl Jam"),
+        Some("Even Flow"),
+    );
+    let single_score = score_search_track_result(
+        "Even Flow",
+        "Pearl Jam",
+        "Even Flow - Single",
+        "Pearl Jam",
+        Some(1991),
+        Some("Pearl Jam Even Flow"),
+        Some("Pearl Jam"),
+        Some("Even Flow"),
+    );
+    assert!(studio_score > single_score + 80);
+
+    let eye_studio = score_search_track_result(
+        "Eye of the Tiger",
+        "Survivor",
+        "Eye of the Tiger",
+        "Survivor",
+        Some(1982),
+        Some("Survivor Eye of the Tiger"),
+        Some("Survivor"),
+        Some("Eye of the Tiger"),
+    );
+    let eye_comp = score_search_track_result(
+        "Eye of the Tiger",
+        "Survivor",
+        "Ultimate Survivor",
+        "Survivor",
+        Some(1982),
+        Some("Survivor Eye of the Tiger"),
+        Some("Survivor"),
+        Some("Eye of the Tiger"),
+    );
+    assert!(eye_studio > eye_comp + 100);
+}
+
+#[tokio::test]
+async fn test_ai_provider_timeout_not_logged_in_and_missing_api_key_fail_clearly() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::time::Duration;
+
+    use chevelle::core::metadata::ai_assist::{
+        classify_harness_cli_error, request_harness_cli_with_timeout,
+    };
+    use chevelle::core::preferences::{AiProvider, Preferences};
+
+    // 1. Classifier recognizes not-logged-in, rate-limit, and model errors clearly
+    let auth_msg = classify_harness_cli_error(
+        AiProvider::Codex,
+        "\x1b[31mError: Not logged in. Please sign in first.\x1b[0m",
+        "",
+    );
+    assert!(auth_msg.contains("codex login"), "got: {auth_msg}");
+
+    let quota_msg = classify_harness_cli_error(AiProvider::Opencode, "HTTP 429 rate limit", "");
+    assert!(quota_msg.to_lowercase().contains("rate limit"));
+
+    // 2. Hanging CLI times out cleanly with actionable message (never freezes Chevelle)
+    let tmp = TempDir::new().unwrap();
+    let write_exec = |name: &str, body: &str| -> PathBuf {
+        let staging = tmp.path().join(format!(".{name}.tmp"));
+        let final_path = tmp.path().join(name);
+        {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&staging).unwrap();
+            f.write_all(body.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+        let mut perms = std::fs::metadata(&staging).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&staging, perms).unwrap();
+        std::fs::rename(&staging, &final_path).unwrap();
+        final_path
+    };
+
+    let hanging = write_exec("fake-hang", "#!/bin/sh\nsleep 5\n");
+
+    let err = request_harness_cli_with_timeout(
+        &hanging,
+        AiProvider::Antigravity,
+        None,
+        "test",
+        Duration::from_millis(150),
+    )
+    .await
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("timed out") && msg.contains("agy login"),
+        "got: {msg}"
+    );
+
+    // 3. CLI printing login prompt with exit 0 still fails with clear login hint
+    let auth_stdout = write_exec(
+        "fake-auth-stdout",
+        "#!/bin/sh\necho 'Please log in to continue'\nexit 0\n",
+    );
+
+    let err = request_harness_cli_with_timeout(
+        &auth_stdout,
+        AiProvider::ClaudeCode,
+        None,
+        "test",
+        Duration::from_secs(2),
+    )
+    .await
+    .unwrap_err();
+    assert!(err.to_string().contains("claude login"), "got: {err}");
+
+    // 4. OpenAI-compatible without API key fails immediately before hitting network
+    let prefs = Preferences {
+        ai_enabled: true,
+        ai_provider: AiProvider::OpenaiCompatible,
+        ai_model: Some("gpt-4o-mini".into()),
+        ai_api_key: None,
+        ..Default::default()
+    };
+    let tracks = vec![AiTrackInput {
+        path: PathBuf::from("/tmp/x.mp3"),
+        filename: "x.mp3".into(),
+        duration_seconds: 180.0,
+        current_tags: TagSnapshot::default(),
+        reason: "unmatched".into(),
+        candidates: vec![],
+        proposed_match: None,
+    }];
+    let err = request_ai_suggestions(&prefs, &tracks).await.unwrap_err();
+    assert!(err.to_string().contains("AI API key is required"));
 }

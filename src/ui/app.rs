@@ -17,7 +17,10 @@ use crate::core::downloader::{
 use crate::core::metadata::tagger::{describe_cover_bytes, read_embedded_cover};
 use crate::core::preferences::Preferences;
 use crate::core::splitter::{Disc, Splitter, Track, find_audio_files};
-use crate::core::usb::{UsbCapacity, UsbLayout, UsbPlan, export_usb, plan_usb};
+use crate::core::usb::{
+    UsbCapacity, UsbDevice, UsbFormatResult, UsbLayout, UsbPlan, export_usb, format_usb_exfat,
+    list_removable_usb_devices, plan_usb,
+};
 use crate::ui::theme::UiTheme;
 
 pub const SPEED_OPTIONS: &[u32] = &[1, 2, 4, 8, 12, 16, 24, 32, 48];
@@ -240,6 +243,15 @@ pub enum Modal {
         failed: bool,
         scroll: usize,
     },
+    FormatUsb {
+        devices: Vec<UsbDevice>,
+        selected: usize,
+        label: String,
+        loading: bool,
+        awaiting_confirm: bool,
+        formatting: bool,
+        error: Option<String>,
+    },
 }
 
 /// Messages sent from background Tokio tasks back to the TUI loop.
@@ -257,6 +269,8 @@ pub enum BgEvent {
     DownloadProbeFinished(Result<ProbeResult, String>),
     DownloadUpdate(DownloadProgress),
     DownloadFinished(Result<PathBuf, String>),
+    UsbDevicesDetected(Result<Vec<UsbDevice>, String>),
+    UsbFormatFinished(Result<UsbFormatResult, String>),
 }
 
 /// Main TUI application state.
@@ -381,7 +395,7 @@ impl App {
             discs: Vec::new(),
             target_media: TargetMedia::AudioCd,
             usb_capacity: UsbCapacity::Gb8,
-            usb_layout: UsbLayout::Flat,
+            usb_layout: UsbLayout::ByArtistAlbum,
             usb_plan: None,
             preview_scroll: 0,
             collapsed_discs: HashSet::new(),
@@ -806,6 +820,58 @@ impl App {
                         }
                     }
                 }
+                BgEvent::UsbDevicesDetected(result) => {
+                    if let Some(Modal::FormatUsb {
+                        ref mut devices,
+                        ref mut selected,
+                        ref mut loading,
+                        ref mut error,
+                        ..
+                    }) = self.modal
+                    {
+                        *loading = false;
+                        match result {
+                            Ok(list) => {
+                                *devices = list;
+                                *selected = 0;
+                                if devices.is_empty() {
+                                    *error = Some(
+                                        "No removable USB drives detected. Connect a pendrive and press [R].".to_string(),
+                                    );
+                                } else {
+                                    *error = None;
+                                }
+                            }
+                            Err(e) => *error = Some(e),
+                        }
+                    }
+                }
+                BgEvent::UsbFormatFinished(result) => match result {
+                    Ok(res) => {
+                        self.modal = None;
+                        self.set_status(
+                            format!(
+                                "Formatted {} ({}) as exFAT (label: {}).",
+                                res.device, res.size, res.label
+                            ),
+                            false,
+                        );
+                    }
+                    Err(e) => {
+                        if let Some(Modal::FormatUsb {
+                            ref mut formatting,
+                            ref mut awaiting_confirm,
+                            ref mut error,
+                            ..
+                        }) = self.modal
+                        {
+                            *formatting = false;
+                            *awaiting_confirm = false;
+                            *error = Some(e.clone());
+                        }
+                        self.set_status(format!("USB format failed: {e}"), true);
+                    }
+                },
             }
         }
     }
@@ -1431,6 +1497,12 @@ impl App {
             {
                 self.action_export_usb();
             }
+            KeyCode::Char('e') | KeyCode::Char('E')
+                if self.section == ActiveSection::Discs
+                    && self.target_media == TargetMedia::UsbPendrive =>
+            {
+                self.action_open_format_usb();
+            }
             KeyCode::Char('z') | KeyCode::Char('Z') if self.section == ActiveSection::Discs => {
                 if self.collapsed_discs.len() == self.discs.len() {
                     self.collapsed_discs.clear();
@@ -1814,15 +1886,51 @@ impl App {
         match export_usb(plan, dest) {
             Ok(res) => self.set_status(
                 format!(
-                    "Exported {} track(s) ({:.1} MB) to USB folder {}",
+                    "Exported {} track(s) ({:.1} MB) to {} [covers: {} ok, {} embedded, {} missing]",
                     res.copied_files,
                     res.total_bytes as f64 / (1024.0 * 1024.0),
-                    res.dest_dir.display()
+                    res.dest_dir.display(),
+                    res.covers_already_present,
+                    res.covers_embedded,
+                    res.covers_missing,
                 ),
                 false,
             ),
             Err(e) => self.set_status(format!("USB export failed: {e}"), true),
         }
+    }
+
+    pub fn action_open_format_usb(&mut self) {
+        self.modal = Some(Modal::FormatUsb {
+            devices: Vec::new(),
+            selected: 0,
+            label: "CHEVELLE".to_string(),
+            loading: true,
+            awaiting_confirm: false,
+            formatting: false,
+            error: None,
+        });
+        self.spawn_usb_device_detection();
+    }
+
+    fn spawn_usb_device_detection(&self) {
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let res = list_removable_usb_devices()
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::UsbDevicesDetected(res));
+        });
+    }
+
+    fn spawn_usb_format(&self, device: String, label: String) {
+        let tx = self.bg_tx.clone();
+        tokio::spawn(async move {
+            let res = format_usb_exfat(&device, &label, true)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = tx.send(BgEvent::UsbFormatFinished(res));
+        });
     }
 
     pub fn action_open_download(&mut self) {
@@ -2824,6 +2932,75 @@ impl App {
                     finished,
                     failed,
                     scroll,
+                });
+            }
+
+            Modal::FormatUsb {
+                devices,
+                mut selected,
+                label,
+                mut loading,
+                mut awaiting_confirm,
+                mut formatting,
+                mut error,
+            } => {
+                if formatting {
+                    self.modal = Some(Modal::FormatUsb {
+                        devices,
+                        selected,
+                        label,
+                        loading,
+                        awaiting_confirm,
+                        formatting,
+                        error,
+                    });
+                    return;
+                }
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('n') | KeyCode::Char('N') => {
+                        if awaiting_confirm {
+                            awaiting_confirm = false;
+                        } else {
+                            self.modal = None;
+                            return;
+                        }
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if !awaiting_confirm => {
+                        selected = selected.saturating_sub(1);
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !awaiting_confirm => {
+                        if selected + 1 < devices.len() {
+                            selected += 1;
+                        }
+                    }
+                    KeyCode::Char('r') | KeyCode::Char('R') if !awaiting_confirm => {
+                        loading = true;
+                        error = None;
+                        self.spawn_usb_device_detection();
+                    }
+                    KeyCode::Enter if !awaiting_confirm && !loading && !devices.is_empty() => {
+                        awaiting_confirm = true;
+                        error = None;
+                    }
+                    KeyCode::Char('y') | KeyCode::Char('Y') if awaiting_confirm => {
+                        if let Some(dev) = devices.get(selected) {
+                            formatting = true;
+                            error = None;
+                            let dev_path = dev.device.clone();
+                            let lbl = label.clone();
+                            self.spawn_usb_format(dev_path, lbl);
+                        }
+                    }
+                    _ => {}
+                }
+                self.modal = Some(Modal::FormatUsb {
+                    devices,
+                    selected,
+                    label,
+                    loading,
+                    awaiting_confirm,
+                    formatting,
+                    error,
                 });
             }
         }

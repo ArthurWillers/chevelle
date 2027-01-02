@@ -428,7 +428,14 @@ fn draw_tagging_view(frame: &mut Frame, app: &mut App, area: Rect) {
         );
     }
 
+    let cover_origin = app
+        .cover_fallback_text
+        .as_deref()
+        .map(|s| format!("Origem: Embutida ({s})"))
+        .unwrap_or_else(|| "Origem: Sem capa embutida".to_string());
+
     let info = vec![
+        Line::from(Span::styled(cover_origin, Style::default().fg(t.muted))),
         Line::from(Span::styled(
             format!("Faixas: {}", app.tracks.len()),
             Style::default().fg(t.fg).add_modifier(Modifier::BOLD),
@@ -570,11 +577,17 @@ fn draw_usb_preview(frame: &mut Frame, app: &App, area: Rect) {
 
         for (i, entry) in plan.entries.iter().enumerate() {
             let mb = entry.size_bytes as f64 / (1024.0 * 1024.0);
+            let cover_badge = if entry.has_cover { "[CAPA]" } else { "[--]" };
+            let cover_color = if entry.has_cover { t.ok } else { t.warn };
             lines.push(Line::from(vec![
                 Span::styled(format!("  {:>3}. ", i + 1), Style::default().fg(t.muted)),
                 Span::styled(
-                    format!("{:<56} ", truncate(&entry.relative_dest, 56)),
+                    format!("{:<50} ", truncate(&entry.relative_dest, 50)),
                     Style::default().fg(t.fg),
+                ),
+                Span::styled(
+                    format!("{cover_badge:<7}"),
+                    Style::default().fg(cover_color),
                 ),
                 Span::styled(format!("{mb:>5.1} MB"), Style::default().fg(t.muted)),
             ]));
@@ -594,7 +607,7 @@ fn draw_usb_preview(frame: &mut Frame, app: &App, area: Rect) {
                 Block::default()
                     .borders(Borders::ALL)
                     .border_style(Style::default().fg(t.accent))
-                    .title(" Organizacao para Pendrive (USB / FAT32) — [X] Exportar ")
+                    .title(" Pendrive (USB / exFAT) — [X] Exportar  [E] Formatar exFAT ")
                     .style(Style::default().bg(t.surface)),
             ),
         area,
@@ -1623,6 +1636,112 @@ fn draw_modal(frame: &mut Frame, app: &App, modal: &Modal, area: Rect) {
         }
 
         Modal::Download { .. } => {}
+
+        Modal::FormatUsb {
+            devices,
+            selected,
+            label,
+            loading,
+            awaiting_confirm,
+            formatting,
+            error,
+        } => {
+            let popup = centered_rect(68, 56, area);
+            frame.render_widget(Clear, popup);
+
+            let border_color = if *awaiting_confirm { t.err } else { t.accent };
+            let block = Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(border_color))
+                .title(" Formatar Pendrive em exFAT (Confirmacao Obrigatoria) ")
+                .style(Style::default().bg(t.surface));
+            let inner = block.inner(popup);
+            frame.render_widget(block, popup);
+
+            let mut lines = Vec::new();
+            lines.push(Line::from(Span::styled(
+                "  Apenas dispositivos USB removiveis sao listados (discos do sistema sao bloqueados).",
+                Style::default().fg(t.muted),
+            )));
+            lines.push(Line::from(Span::styled(
+                format!("  Rotulo exFAT: {label}"),
+                Style::default().fg(t.fg),
+            )));
+            lines.push(Line::from(""));
+
+            if *loading {
+                lines.push(Line::from(Span::styled(
+                    "  Detectando pendrives USB removiveis...",
+                    Style::default().fg(t.accent),
+                )));
+            } else if *formatting {
+                lines.push(Line::from(Span::styled(
+                    "  Formatando pendrive em exFAT... aguarde.",
+                    Style::default().fg(t.warn).add_modifier(Modifier::BOLD),
+                )));
+            } else if devices.is_empty() {
+                lines.push(Line::from(Span::styled(
+                    "  Nenhum pendrive USB removivel detectado.",
+                    Style::default().fg(t.warn),
+                )));
+            } else {
+                for (idx, d) in devices.iter().enumerate() {
+                    let marker = if idx == *selected { ">" } else { " " };
+                    let mps = if d.mountpoints.is_empty() {
+                        "desmontado".to_string()
+                    } else {
+                        d.mountpoints.join(", ")
+                    };
+                    let style = if idx == *selected {
+                        Style::default().fg(t.accent).add_modifier(Modifier::BOLD)
+                    } else {
+                        Style::default().fg(t.fg)
+                    };
+                    lines.push(Line::from(Span::styled(
+                        format!(
+                            "  {marker} {} — {} ({}, {}, {})",
+                            d.device,
+                            d.model,
+                            d.size,
+                            d.fstype.as_deref().unwrap_or("?"),
+                            mps
+                        ),
+                        style,
+                    )));
+                }
+            }
+
+            if *awaiting_confirm && let Some(dev) = devices.get(*selected) {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!(
+                        "  ATENCAO: TODOS OS DADOS EM {} ({} / {}) SERAO APAGADOS!",
+                        dev.device, dev.model, dev.size
+                    ),
+                    Style::default().fg(t.err).add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(Span::styled(
+                    "  Pressione [Y] para confirmar formatacao em exFAT ou [N / Esc] para cancelar.",
+                    Style::default().fg(t.warn),
+                )));
+            } else if !*loading && !*formatting {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "  [Up/Down] Selecionar  [Enter] Pedir confirmacao  [R] Atualizar  [Esc] Cancelar",
+                    Style::default().fg(t.muted),
+                )));
+            }
+
+            if let Some(err) = error {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    format!("  Erro: {err}"),
+                    Style::default().fg(t.err),
+                )));
+            }
+
+            frame.render_widget(Paragraph::new(lines).wrap(Wrap { trim: false }), inner);
+        }
     }
 }
 

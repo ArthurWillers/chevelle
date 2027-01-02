@@ -25,7 +25,7 @@ ApplicationWindow {
     property int taggingTab: 0
     property bool showApiKey: false
     property bool showAiApiKey: false
-    readonly property bool typing: downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus || cfgSourceField.activeFocus || cfgDownloadField.activeFocus || cfgApiKeyField.activeFocus || cfgCookiesField.activeFocus || cfgDeviceField.activeFocus || cfgAiBaseUrlField.activeFocus || cfgAiApiKeyField.activeFocus || trackFixSearchField.activeFocus || fixTitleField.activeFocus || fixArtistField.activeFocus || fixAlbumField.activeFocus || fixYearField.activeFocus || fixTrackNumField.activeFocus || fixFilenameField.activeFocus || trackFixPopup.opened
+    readonly property bool typing: downloadUrlField.activeFocus || downloadDestField.activeFocus || usbDestField.activeFocus || usbFormatLabelField.activeFocus || formatUsbPopup.opened || cfgSourceField.activeFocus || cfgDownloadField.activeFocus || cfgApiKeyField.activeFocus || cfgCookiesField.activeFocus || cfgDeviceField.activeFocus || cfgAiBaseUrlField.activeFocus || cfgAiApiKeyField.activeFocus || trackFixSearchField.activeFocus || fixTitleField.activeFocus || fixArtistField.activeFocus || fixAlbumField.activeFocus || fixYearField.activeFocus || fixTrackNumField.activeFocus || fixFilenameField.activeFocus || trackFixPopup.opened
 
     function openFixFor(path, suggestedQuery) {
         backend.openTrackFix(path);
@@ -690,6 +690,15 @@ ApplicationWindow {
                                             font.pixelSize: 12
                                             color: win.mutedCol
                                         }
+                                    }
+
+                                    Label {
+                                        Layout.fillWidth: true
+                                        visible: backend.activeCoverSource !== ""
+                                        text: qsTr("Cover source: %1").arg(backend.activeCoverSource)
+                                        font.pixelSize: 11
+                                        color: win.mutedCol
+                                        elide: Text.ElideRight
                                     }
 
                                     Label {
@@ -1840,8 +1849,22 @@ ApplicationWindow {
 
                                 ActionButton {
                                     objectName: "usbLayoutButton"
-                                    text: backend.usbLayout === "flat" ? qsTr("Layout: Flat") : qsTr("Layout: By Album")
+                                    text: backend.usbLayout === "by-artist-album"
+                                          ? qsTr("Layout: Artist / Album")
+                                          : (backend.usbLayout === "flat" ? qsTr("Layout: Flat") : qsTr("Layout: By Album"))
                                     onClicked: backend.toggleUsbLayout()
+                                }
+
+                                ActionButton {
+                                    objectName: "formatUsbButton"
+                                    text: qsTr("Format exFAT…")
+                                    enabled: !backend.busy
+                                    onClicked: {
+                                        formatUsbPopup.selectedDevice = "";
+                                        formatUsbPopup.selectedSummary = "";
+                                        backend.refreshUsbDevices();
+                                        formatUsbPopup.open();
+                                    }
                                 }
 
                                 ActionButton {
@@ -1894,6 +1917,11 @@ ApplicationWindow {
                                                 Layout.fillWidth: true
                                                 text: modelData.dest
                                                 elide: Text.ElideRight
+                                            }
+                                            Label {
+                                                text: modelData.hasCover ? qsTr("Cover OK") : qsTr("No cover")
+                                                color: modelData.hasCover ? (theme.colors.green || theme.accent) : win.mutedCol
+                                                font.pixelSize: 11
                                             }
                                             Label {
                                                 text: modelData.sizeMb
@@ -2800,6 +2828,143 @@ ApplicationWindow {
                         backend.saveManualTrackEdit(fixTitleField.text, fixArtistField.text, fixAlbumField.text,
                                                     fixYearField.text, fixTrackNumField.text, fixFilenameField.text);
                         trackFixPopup.close();
+                    }
+                }
+            }
+        }
+    }
+
+    Popup {
+        id: formatUsbPopup
+        objectName: "formatUsbPopup"
+        anchors.centerIn: Overlay.overlay
+        width: Math.min(win.width - 64, 560)
+        modal: true
+        focus: true
+        padding: 20
+        property string selectedDevice: ""
+        property string selectedSummary: ""
+        background: Rectangle {
+            color: theme.background
+            border.color: formatUsbPopup.selectedDevice !== "" ? (theme.colors.red || theme.accent) : win.borderCol
+            radius: theme.radius
+        }
+
+        ColumnLayout {
+            width: parent.width
+            spacing: 12
+
+            RowLayout {
+                Layout.fillWidth: true
+                Label {
+                    Layout.fillWidth: true
+                    text: qsTr("Format USB Drive as exFAT")
+                    font.pixelSize: 15
+                    font.bold: true
+                }
+                ActionButton {
+                    text: qsTr("Refresh")
+                    onClicked: backend.refreshUsbDevices()
+                }
+                ActionButton {
+                    text: qsTr("Close")
+                    onClicked: formatUsbPopup.close()
+                }
+            }
+
+            Label {
+                Layout.fillWidth: true
+                wrapMode: Text.Wrap
+                font.pixelSize: 11
+                color: win.mutedCol
+                text: qsTr("Only removable USB drives are shown. System disks are never listed.")
+            }
+
+            Rectangle {
+                Layout.fillWidth: true
+                Layout.preferredHeight: 150
+                radius: Math.max(4, theme.radius)
+                color: win.surfaceBg
+                border.color: win.borderCol
+
+                ListView {
+                    anchors.fill: parent
+                    clip: true
+                    model: backend.usbDevices
+                    delegate: Rectangle {
+                        required property var modelData
+                        width: ListView.view.width
+                        height: 44
+                        color: formatUsbPopup.selectedDevice === modelData.device ? Qt.rgba(theme.accent.r, theme.accent.g, theme.accent.b, 0.2) : "transparent"
+
+                        MouseArea {
+                            anchors.fill: parent
+                            onClicked: {
+                                formatUsbPopup.selectedDevice = modelData.device;
+                                formatUsbPopup.selectedSummary = modelData.device + " — " + modelData.model + " (" + modelData.size + ")";
+                            }
+                        }
+
+                        RowLayout {
+                            anchors.fill: parent
+                            anchors.leftMargin: 12
+                            anchors.rightMargin: 12
+                            spacing: 10
+                            Label {
+                                text: modelData.device
+                                font.bold: true
+                                color: theme.accent
+                            }
+                            Label {
+                                Layout.fillWidth: true
+                                text: modelData.model + " · " + modelData.size + " · " + modelData.fstype + " (" + modelData.mountpoint + ")"
+                                elide: Text.ElideRight
+                                font.pixelSize: 12
+                            }
+                        }
+                    }
+                }
+
+                Label {
+                    anchors.centerIn: parent
+                    visible: backend.usbDevices.length === 0
+                    text: qsTr("No removable USB drives detected")
+                    color: win.mutedCol
+                }
+            }
+
+            TextField {
+                id: usbFormatLabelField
+                Layout.fillWidth: true
+                text: "CHEVELLE"
+                placeholderText: qsTr("Volume label (max 11 ASCII chars)")
+            }
+
+            Label {
+                Layout.fillWidth: true
+                visible: formatUsbPopup.selectedDevice !== ""
+                wrapMode: Text.Wrap
+                font.bold: true
+                font.pixelSize: 12
+                color: theme.colors.red || theme.accent
+                text: qsTr("WARNING: All data on %1 will be permanently erased!").arg(formatUsbPopup.selectedSummary)
+            }
+
+            RowLayout {
+                Layout.fillWidth: true
+                Item { Layout.fillWidth: true }
+                ActionButton {
+                    text: qsTr("Cancel")
+                    onClicked: formatUsbPopup.close()
+                }
+                ActionButton {
+                    objectName: "confirmFormatUsbButton"
+                    text: qsTr("Confirm Format exFAT")
+                    highlighted: true
+                    enabled: formatUsbPopup.selectedDevice !== "" && !backend.busy
+                    onClicked: {
+                        backend.formatUsbExfat(formatUsbPopup.selectedDevice, usbFormatLabelField.text);
+                        formatUsbPopup.close();
                     }
                 }
             }

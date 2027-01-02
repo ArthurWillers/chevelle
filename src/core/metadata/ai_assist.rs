@@ -11,7 +11,7 @@ use crate::core::metadata::canonical::{
     build_single_track_plan, select_best_recording_match,
     select_canonical_release_for_track_with_title,
 };
-use crate::core::metadata::provider::{OnlineMetadataClient, cover_art_archive_url};
+use crate::core::metadata::provider::OnlineMetadataClient;
 use crate::core::metadata::tagger::TagSnapshot;
 use crate::core::metadata::{IdentifyProgressEvent, IdentifyReport, scan_collection};
 use crate::core::preferences::{AiProvider, Preferences};
@@ -564,7 +564,8 @@ pub async fn request_ai_suggestions_with_prompt(
         AiProvider::Opencode => {
             let bin = which::which("opencode").map_err(|_| {
                 ChevelleError::InvalidArgument(
-                    "OpenCode CLI (`opencode`) is not installed or not in PATH.".to_string(),
+                    "OpenCode CLI (`opencode`) is not installed or not in PATH — install it or pick another provider in Settings."
+                        .to_string(),
                 )
             })?;
             request_harness_cli(
@@ -578,7 +579,8 @@ pub async fn request_ai_suggestions_with_prompt(
         AiProvider::Antigravity => {
             let bin = which::which("agy").map_err(|_| {
                 ChevelleError::InvalidArgument(
-                    "Antigravity CLI (`agy`) is not installed or not in PATH.".to_string(),
+                    "Antigravity CLI (`agy`) is not installed or not in PATH — install it or pick another provider in Settings."
+                        .to_string(),
                 )
             })?;
             request_harness_cli(
@@ -592,7 +594,8 @@ pub async fn request_ai_suggestions_with_prompt(
         AiProvider::Codex => {
             let bin = which::which("codex").map_err(|_| {
                 ChevelleError::InvalidArgument(
-                    "Codex CLI (`codex`) is not installed or not in PATH.".to_string(),
+                    "Codex CLI (`codex`) is not installed or not in PATH — install it or pick another provider in Settings."
+                        .to_string(),
                 )
             })?;
             request_harness_cli(&bin, AiProvider::Codex, prefs.ai_model.as_deref(), prompt).await
@@ -600,7 +603,8 @@ pub async fn request_ai_suggestions_with_prompt(
         AiProvider::ClaudeCode => {
             let bin = which::which("claude").map_err(|_| {
                 ChevelleError::InvalidArgument(
-                    "Claude Code CLI (`claude`) is not installed or not in PATH.".to_string(),
+                    "Claude Code CLI (`claude`) is not installed or not in PATH — install it or pick another provider in Settings."
+                        .to_string(),
                 )
             })?;
             request_harness_cli(
@@ -619,13 +623,100 @@ pub async fn request_ai_suggestions_with_prompt(
     }
 }
 
+const DEFAULT_AI_CLI_TIMEOUT: Duration = Duration::from_secs(90);
+
+fn harness_login_hint(provider: AiProvider) -> &'static str {
+    match provider {
+        AiProvider::Opencode => "opencode auth login",
+        AiProvider::Antigravity => "agy login",
+        AiProvider::Codex => "codex login",
+        AiProvider::ClaudeCode => "claude login",
+        _ => "your AI provider login command",
+    }
+}
+
+/// Produce a clear, actionable error when a CLI harness fails or prints an auth/quota notice
+/// instead of valid JSON, so the tagging workflow never hangs or shows raw opaque errors.
+pub fn classify_harness_cli_error(provider: AiProvider, stderr: &str, stdout: &str) -> String {
+    let clean_err = strip_ansi_codes(stderr).trim().to_string();
+    let clean_out = strip_ansi_codes(stdout).trim().to_string();
+    let combined_lower = format!("{clean_err}\n{clean_out}").to_ascii_lowercase();
+    let name = provider.as_str();
+    let login_hint = harness_login_hint(provider);
+
+    let auth_terms = [
+        "not logged in",
+        "please log in",
+        "please sign in",
+        "login required",
+        "authentication required",
+        "authenticate",
+        "unauthorized",
+        "invalid api key",
+        "missing api key",
+        "api key not found",
+        "no credentials",
+        "credentials not found",
+        "not authenticated",
+        "401 ",
+        "403 ",
+    ];
+    if auth_terms.iter().any(|t| combined_lower.contains(t)) {
+        return format!(
+            "{name} is not logged in or lacks valid credentials — run `{login_hint}` or pick another provider in Settings."
+        );
+    }
+
+    let quota_terms = ["rate limit", "too many requests", "quota exceeded", "429 "];
+    if quota_terms.iter().any(|t| combined_lower.contains(t)) {
+        return format!(
+            "{name} reached its rate limit or quota — wait a moment or pick another provider/model in Settings."
+        );
+    }
+
+    let model_terms = [
+        "model not found",
+        "unknown model",
+        "invalid model",
+        "model does not exist",
+        "unsupported model",
+    ];
+    if model_terms.iter().any(|t| combined_lower.contains(t)) {
+        return format!(
+            "{name} rejected the selected model — choose a different model in Settings."
+        );
+    }
+
+    let detail = if !clean_err.is_empty() {
+        clean_err
+    } else if !clean_out.is_empty() {
+        clean_out
+    } else {
+        "CLI exited with an error".to_string()
+    };
+    let truncated: String = detail.chars().take(240).collect();
+    format!("{name} failed: {truncated}")
+}
+
 /// Run an installed official AI CLI harness (`opencode`, `agy`, `codex`, `claude`) cleanly
-/// without requiring manual API keys or custom commands.
+/// without requiring manual API keys or custom commands. Enforces a timeout so interactive
+/// login prompts can never hang Chevelle.
 pub async fn request_harness_cli(
     binary: &Path,
     provider: AiProvider,
     model: Option<&str>,
     prompt: &str,
+) -> Result<Vec<AiTrackSuggestion>, ChevelleError> {
+    request_harness_cli_with_timeout(binary, provider, model, prompt, DEFAULT_AI_CLI_TIMEOUT).await
+}
+
+/// Same as `request_harness_cli`, with an explicit timeout (useful for deterministic tests).
+pub async fn request_harness_cli_with_timeout(
+    binary: &Path,
+    provider: AiProvider,
+    model: Option<&str>,
+    prompt: &str,
+    timeout: Duration,
 ) -> Result<Vec<AiTrackSuggestion>, ChevelleError> {
     let clean_model = model
         .map(str::trim)
@@ -673,7 +764,8 @@ pub async fn request_harness_cli(
     };
 
     cmd.stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped());
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
     if pipe_stdin {
         cmd.stdin(std::process::Stdio::piped());
     } else {
@@ -689,22 +781,31 @@ pub async fn request_harness_cli(
         let _ = stdin.shutdown().await;
     }
 
-    let output = child.wait_with_output().await?;
+    let output = match tokio::time::timeout(timeout, child.wait_with_output()).await {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(ChevelleError::InvalidArgument(format!(
+                "{} CLI timed out after {}s (it may be waiting for interactive login) — run `{}` or pick another provider in Settings.",
+                provider.as_str(),
+                timeout.as_secs(),
+                harness_login_hint(provider),
+            )));
+        }
+    };
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ChevelleError::ProcessFailed {
             tool: provider.as_str().to_string(),
             code: output.status.code(),
-            message: if stderr.is_empty() {
-                "AI harness CLI exited with an error".to_string()
-            } else {
-                stderr
-            },
+            message: classify_harness_cli_error(provider, &stderr, &stdout),
         });
     }
 
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    parse_ai_suggestions_json(&stdout)
+    parse_ai_suggestions_json(&stdout).map_err(|_| {
+        ChevelleError::InvalidArgument(classify_harness_cli_error(provider, &stderr, &stdout))
+    })
 }
 
 async fn request_openai_compatible(
@@ -734,6 +835,22 @@ async fn request_openai_compatible(
             )
         })?;
 
+    let api_key = prefs
+        .ai_api_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty());
+
+    let is_local_base = base.starts_with("http://127.0.0.1")
+        || base.starts_with("http://localhost")
+        || base.starts_with("http://[::1]");
+    if prefs.ai_provider == AiProvider::OpenaiCompatible && api_key.is_none() && !is_local_base {
+        return Err(ChevelleError::InvalidArgument(
+            "AI API key is required for OpenAI-compatible provider — configure it in Settings."
+                .to_string(),
+        ));
+    }
+
     let client = reqwest::Client::builder()
         .timeout(Duration::from_secs(45))
         .build()
@@ -751,17 +868,21 @@ async fn request_openai_compatible(
     });
 
     let mut req = client.post(&url).json(&body);
-    if let Some(key) = prefs
-        .ai_api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|k| !k.is_empty())
-    {
+    if let Some(key) = api_key {
         req = req.bearer_auth(key);
     }
 
     let resp = req.send().await.map_err(|e| {
-        ChevelleError::InvalidArgument(format!("AI provider request failed: {}", e.without_url()))
+        if prefs.ai_provider == AiProvider::Ollama && e.is_connect() {
+            ChevelleError::InvalidArgument(format!(
+                "Could not connect to Ollama at {base} — start it with `ollama serve` or pick another provider in Settings."
+            ))
+        } else {
+            ChevelleError::InvalidArgument(format!(
+                "AI provider request failed: {}",
+                e.without_url()
+            ))
+        }
     })?;
     let status = resp.status();
     let text = resp.text().await.map_err(|e| {
@@ -769,9 +890,15 @@ async fn request_openai_compatible(
     })?;
 
     if !status.is_success() {
+        let code = status.as_u16();
+        let hint = match code {
+            401 | 403 => "API key rejected or unauthorized — check your AI API key in Settings.",
+            404 => "endpoint or model not found — check Base URL and model in Settings.",
+            429 => "rate limit or quota exceeded — wait a moment or switch provider in Settings.",
+            _ => "check your endpoint, model, and API key in Settings.",
+        };
         return Err(ChevelleError::InvalidArgument(format!(
-            "AI provider returned HTTP {} — check your endpoint, model, and API key in Settings.",
-            status.as_u16()
+            "AI provider returned HTTP {code} — {hint}"
         )));
     }
 
@@ -856,9 +983,15 @@ async fn request_gemini(
     })?;
 
     if !status.is_success() {
+        let code = status.as_u16();
+        let hint = match code {
+            401 | 403 => "API key invalid or unauthorized — check your Gemini API key in Settings.",
+            404 => "model not found — pick another Gemini model in Settings.",
+            429 => "rate limit or quota exceeded — wait a moment or switch provider in Settings.",
+            _ => "check your model and API key in Settings.",
+        };
         return Err(ChevelleError::InvalidArgument(format!(
-            "Gemini API returned HTTP {} — check your model and API key in Settings.",
-            status.as_u16()
+            "Gemini API returned HTTP {code} — {hint}"
         )));
     }
 
@@ -910,6 +1043,7 @@ pub async fn request_acp_stdio(
         .stdin(std::process::Stdio::piped())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
         .spawn()
         .map_err(|e| {
             ChevelleError::InvalidArgument(format!("Failed to launch ACP command '{program}': {e}"))
@@ -933,7 +1067,16 @@ pub async fn request_acp_stdio(
         let _ = stdin.shutdown().await;
     }
 
-    let output = child.wait_with_output().await?;
+    let output = match tokio::time::timeout(DEFAULT_AI_CLI_TIMEOUT, child.wait_with_output()).await
+    {
+        Ok(res) => res?,
+        Err(_) => {
+            return Err(ChevelleError::InvalidArgument(format!(
+                "ACP command '{program}' timed out after {}s.",
+                DEFAULT_AI_CLI_TIMEOUT.as_secs()
+            )));
+        }
+    };
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
         return Err(ChevelleError::ProcessFailed {
@@ -1012,6 +1155,7 @@ where
     let mut file_plans: Vec<FileTagPlan> = Vec::new();
     let mut unmatched_files: Vec<PathBuf> = Vec::new();
     let mut first_cover: Option<String> = None;
+    let mut first_cover_source: Option<String> = None;
     let mut processed = 0usize;
 
     const BATCH_SIZE: usize = 15;
@@ -1115,7 +1259,16 @@ where
             }
 
             if let Some(release) = resolved_release {
-                let cover = Some(cover_art_archive_url(&release.release_mbid));
+                let resolved_cover = client
+                    .resolve_validated_cover(
+                        &release.release_mbid,
+                        &release.release_group_mbid,
+                        &[],
+                        Some(&release.album_artist),
+                        Some(&release.title),
+                    )
+                    .await;
+                let cover = resolved_cover.as_ref().map(|c| c.url.clone());
                 let mut match_input = local_input;
                 if match_input.current_tags.title.is_none() {
                     match_input.current_tags.title = sug.title.clone();
@@ -1127,8 +1280,12 @@ where
                 {
                     fp.before = tr.tags.clone();
                     fp.matched_by = "ai_suggestion".to_string();
+                    if let Some(ref rc) = resolved_cover {
+                        fp.cover_source = Some(rc.source.clone());
+                    }
                     if first_cover.is_none() {
                         first_cover = cover;
+                        first_cover_source = fp.cover_source.clone();
                     }
                     file_plans.push(fp);
                     continue;
@@ -1172,6 +1329,7 @@ where
                         best.to_file_tag_plan(tr.path.clone(), tr.tags.clone(), "ai_suggestion");
                     if first_cover.is_none() {
                         first_cover = fp.cover_art_url.clone();
+                        first_cover_source = fp.cover_source.clone();
                     }
                     file_plans.push(fp);
                     continue;
@@ -1203,6 +1361,7 @@ where
             unmatched_files,
             missing_tracks: Vec::new(),
             cover_art_url: first_cover,
+            cover_source: first_cover_source,
             musicbrainz_url: String::new(),
         })
     };
@@ -1284,6 +1443,7 @@ where
     let total = items.len();
     let mut corrections: Vec<FileTagPlan> = Vec::new();
     let mut first_cover: Option<String> = None;
+    let mut first_cover_source: Option<String> = None;
     let mut processed = 0usize;
 
     const BATCH_SIZE: usize = 15;
@@ -1403,7 +1563,16 @@ where
             }
 
             if let Some(release) = resolved_release {
-                let cover = Some(cover_art_archive_url(&release.release_mbid));
+                let resolved_cover = client
+                    .resolve_validated_cover(
+                        &release.release_mbid,
+                        &release.release_group_mbid,
+                        &[],
+                        Some(&release.album_artist),
+                        Some(&release.title),
+                    )
+                    .await;
+                let cover = resolved_cover.as_ref().map(|c| c.url.clone());
                 let mut match_input = local_input;
                 if match_input.current_tags.title.is_none() {
                     match_input.current_tags.title = sug.title.clone();
@@ -1415,8 +1584,12 @@ where
                 {
                     fp.before = fp_orig.before.clone();
                     fp.matched_by = "ai_suggestion".to_string();
+                    if let Some(ref rc) = resolved_cover {
+                        fp.cover_source = Some(rc.source.clone());
+                    }
                     if first_cover.is_none() {
                         first_cover = cover;
+                        first_cover_source = fp.cover_source.clone();
                     }
                     corrections.push(fp);
                     continue;
@@ -1462,6 +1635,7 @@ where
                     );
                     if first_cover.is_none() {
                         first_cover = fp.cover_art_url.clone();
+                        first_cover_source = fp.cover_source.clone();
                     }
                     corrections.push(fp);
                 }
@@ -1498,6 +1672,7 @@ where
             unmatched_files: Vec::new(),
             missing_tracks: Vec::new(),
             cover_art_url: first_cover,
+            cover_source: first_cover_source,
             musicbrainz_url: String::new(),
         })
     };

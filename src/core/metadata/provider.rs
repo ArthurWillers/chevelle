@@ -14,7 +14,11 @@ use crate::core::metadata::canonical::{
 };
 use crate::core::metadata::tagger::TagSnapshot;
 
-pub const USER_AGENT: &str = "chevelle/0.2.0 (https://github.com/ArthurWillers/chevelle)";
+pub const USER_AGENT: &str = concat!(
+    "chevelle/",
+    env!("CARGO_PKG_VERSION"),
+    " (https://github.com/ArthurWillers/chevelle)"
+);
 const MUSICBRAINZ_MIN_INTERVAL: Duration = Duration::from_millis(1050);
 
 /// Release-group summary embedded in AcoustID `meta=recordings+releasegroups` responses.
@@ -87,12 +91,14 @@ impl TrackSearchResult {
             cover_summary: before.cover_summary.clone(),
         };
         let proposed_filename = format_clean_filename(&after, &file_path);
+        let cover_source = self.cover_art_url.as_deref().map(cover_source_from_url);
         FileTagPlan {
             path: file_path,
             before,
             after,
             matched_by: matched_by.to_string(),
             cover_art_url: self.cover_art_url.clone(),
+            cover_source,
             release_group_mbid: self.release_group_mbid.clone(),
             proposed_filename,
         }
@@ -290,7 +296,7 @@ impl OnlineMetadataClient {
         };
 
         let cache_key = format!("{}:{}", fp.duration.round() as u64, fp.fingerprint);
-        if let Some(cached) = self.cache.get("acoustid-rg", &cache_key) {
+        if let Some(cached) = self.cache.get("acoustid-rg-v2", &cache_key) {
             return parse_acoustid_matches_response(200, &cached);
         }
 
@@ -299,7 +305,9 @@ impl OnlineMetadataClient {
             .get("https://api.acoustid.org/v2/lookup")
             .query(&[
                 ("client", api_key.as_str()),
-                ("meta", "recordings+releasegroups"),
+                // AcoustID expects space-separated meta tokens (form-urlencoded as '+');
+                // passing a literal '+' gets encoded as '%2B' and silently drops recordings.
+                ("meta", "recordings releasegroups"),
                 ("duration", &format!("{}", fp.duration.round() as u64)),
                 ("fingerprint", fp.fingerprint.as_str()),
             ])
@@ -319,7 +327,7 @@ impl OnlineMetadataClient {
         })?;
 
         let matches = parse_acoustid_matches_response(status.as_u16(), &text)?;
-        self.cache.put("acoustid-rg", &cache_key, &text);
+        self.cache.put("acoustid-rg-v2", &cache_key, &text);
         Ok(matches)
     }
 
@@ -619,7 +627,7 @@ impl OnlineMetadataClient {
         Ok(results)
     }
 
-    /// Download cover art from an allowed official host (`coverartarchive.org` or `*.mzstatic.com`).
+    /// Download cover art from an allowed official host (`coverartarchive.org`, `*.mzstatic.com`, `*.dzcdn.net`).
     pub async fn fetch_cover_art_url(&self, url: &str) -> Option<Vec<u8>> {
         if !is_allowed_cover_url(url) {
             return None;
@@ -636,30 +644,237 @@ impl OnlineMetadataClient {
         }
     }
 
-    /// Fetch official front cover art from Cover Art Archive for the chosen release,
-    /// falling back to its release-group. Never uses generic image search.
+    /// Download cover art from an allowed official host and reject low-res / non-square /
+    /// photo-like covers via `assess_cover_image`.
+    pub async fn fetch_validated_cover_art_url(&self, url: &str) -> Option<Vec<u8>> {
+        let bytes = self.fetch_cover_art_url(url).await?;
+        match assess_cover_image(&bytes) {
+            CoverQuality::Accepted { .. } => Some(bytes),
+            CoverQuality::Rejected { .. } => None,
+        }
+    }
+
+    async fn fetch_caa_metadata_json(&self, kind: &str, mbid: &str) -> Option<String> {
+        if mbid.trim().is_empty() {
+            return None;
+        }
+        let ns = format!("caa-{kind}");
+        if let Some(cached) = self.cache.get(&ns, mbid) {
+            return Some(cached);
+        }
+        let url = format!("https://coverartarchive.org/{kind}/{mbid}");
+        let resp = self.http.get(&url).send().await.ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let text = resp.text().await.ok()?;
+        if is_error_payload(&text) {
+            return None;
+        }
+        self.cache.put(&ns, mbid, &text);
+        Some(text)
+    }
+
+    /// Fetch official alternate release MBIDs belonging to the same MusicBrainz release-group
+    /// (used only when both the chosen release and the release-group cover are missing/rejected).
+    async fn fetch_mb_release_group_releases(
+        &self,
+        release_group_mbid: &str,
+        exclude_mbid: &str,
+        limit: usize,
+    ) -> Vec<String> {
+        if release_group_mbid.trim().is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let body = if let Some(cached) = self.cache.get("mb-rg-releases", release_group_mbid) {
+            cached
+        } else {
+            let url = format!(
+                "https://musicbrainz.org/ws/2/release-group/{release_group_mbid}?inc=releases&fmt=json"
+            );
+            let Ok(Some(text)) = self.mb_get_text(&url, &[]).await else {
+                return Vec::new();
+            };
+            self.cache.put("mb-rg-releases", release_group_mbid, &text);
+            text
+        };
+        parse_mb_release_group_official_ids(&body, exclude_mbid, limit)
+    }
+
+    /// Resolve the cleanest official front cover art for a MusicBrainz release:
+    /// 1. Official pure `Front` from the chosen release on Cover Art Archive (validated).
+    /// 2. Official pure `Front` from the album's release-group on Cover Art Archive (validated).
+    /// 3. Official pure `Front` from other official releases of the same release-group (validated).
+    /// 4. Official album artwork fallback from iTunes / Deezer when artist & album are known.
+    ///
+    /// Caches resolved cover URL + source per `(release_mbid, release_group_mbid)` so repeated
+    /// scans/identifications stay fast while still rejecting photos, cassettes, and low-res images.
+    pub async fn resolve_validated_cover(
+        &self,
+        release_mbid: &str,
+        release_group_mbid: &str,
+        alternate_release_mbids: &[String],
+        artist: Option<&str>,
+        album: Option<&str>,
+    ) -> Option<ResolvedCover> {
+        let cache_key = format!("{release_mbid}|{release_group_mbid}");
+        if let Some(cached) = self.cache.get("cover-resolved-v1", &cache_key)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&cached)
+            && let (Some(url), Some(source)) = (
+                val.get("url").and_then(|s| s.as_str()),
+                val.get("source").and_then(|s| s.as_str()),
+            )
+        {
+            return Some(ResolvedCover {
+                url: url.to_string(),
+                source: source.to_string(),
+                bytes: None,
+            });
+        }
+
+        let try_caa_entity = |kind: &'static str, id: String, source_label: &'static str| async move {
+            if id.trim().is_empty() {
+                return None;
+            }
+            if let Some(json) = self.fetch_caa_metadata_json(kind, &id).await {
+                let candidate_url = select_clean_caa_front_url(&json)?;
+                let bytes = self.fetch_validated_cover_art_url(&candidate_url).await?;
+                return Some(ResolvedCover {
+                    url: candidate_url,
+                    source: source_label.to_string(),
+                    bytes: Some(bytes),
+                });
+            }
+            None
+        };
+
+        // 1. Chosen release (strict pure Front + image validation)
+        if let Some(found) = try_caa_entity(
+            "release",
+            release_mbid.to_string(),
+            "Cover Art Archive (release)",
+        )
+        .await
+        {
+            self.cache_resolved_cover(&cache_key, &found);
+            return Some(found);
+        }
+
+        // 2. Release-group canonical front cover
+        if !release_group_mbid.trim().is_empty() {
+            if let Some(found) = try_caa_entity(
+                "release-group",
+                release_group_mbid.to_string(),
+                "Cover Art Archive (release-group)",
+            )
+            .await
+            {
+                self.cache_resolved_cover(&cache_key, &found);
+                return Some(found);
+            }
+            // Fallback direct endpoint when CAA release-group JSON omits thumbnail metadata
+            let direct_rg =
+                format!("https://coverartarchive.org/release-group/{release_group_mbid}/front-500");
+            if let Some(bytes) = self.fetch_validated_cover_art_url(&direct_rg).await {
+                let found = ResolvedCover {
+                    url: direct_rg,
+                    source: "Cover Art Archive (release-group)".to_string(),
+                    bytes: Some(bytes),
+                };
+                self.cache_resolved_cover(&cache_key, &found);
+                return Some(found);
+            }
+        }
+
+        // 3. Other official releases from the same release-group
+        let mut alt_ids: Vec<String> = alternate_release_mbids
+            .iter()
+            .filter(|id| !id.trim().is_empty() && id.as_str() != release_mbid)
+            .take(2)
+            .cloned()
+            .collect();
+        if alt_ids.len() < 2 && !release_group_mbid.trim().is_empty() {
+            for id in self
+                .fetch_mb_release_group_releases(release_group_mbid, release_mbid, 3)
+                .await
+            {
+                if !alt_ids.contains(&id) {
+                    alt_ids.push(id);
+                    if alt_ids.len() >= 2 {
+                        break;
+                    }
+                }
+            }
+        }
+        for alt_id in alt_ids {
+            if let Some(found) =
+                try_caa_entity("release", alt_id, "Cover Art Archive (alternate release)").await
+            {
+                self.cache_resolved_cover(&cache_key, &found);
+                return Some(found);
+            }
+        }
+
+        // 4. Official store artwork fallback (iTunes / Deezer) for the same album
+        if let (Some(ar), Some(al)) = (
+            artist.map(str::trim).filter(|s| !s.is_empty()),
+            album.map(str::trim).filter(|s| !s.is_empty()),
+        ) {
+            let query = format!("{ar} {al}");
+            let (itunes_res, deezer_res) = tokio::join!(
+                self.search_itunes_tracks(&query, Some(ar), None, 6),
+                self.search_deezer_tracks(&query, Some(ar), None, 6),
+            );
+            let norm_al = normalize_title(al);
+            let mut candidates: Vec<TrackSearchResult> = itunes_res.unwrap_or_default();
+            candidates.extend(deezer_res.unwrap_or_default());
+            for hit in candidates {
+                let hit_al = normalize_title(&hit.album);
+                if hit_al.is_empty() || (!hit_al.contains(&norm_al) && !norm_al.contains(&hit_al)) {
+                    continue;
+                }
+                if let Some(ref url) = hit.cover_art_url
+                    && let Some(bytes) = self.fetch_validated_cover_art_url(url).await
+                {
+                    let source = cover_source_from_url(url);
+                    let found = ResolvedCover {
+                        url: url.clone(),
+                        source,
+                        bytes: Some(bytes),
+                    };
+                    self.cache_resolved_cover(&cache_key, &found);
+                    return Some(found);
+                }
+            }
+        }
+
+        None
+    }
+
+    fn cache_resolved_cover(&self, cache_key: &str, cover: &ResolvedCover) {
+        let payload = serde_json::json!({
+            "url": cover.url,
+            "source": cover.source,
+        });
+        self.cache
+            .put("cover-resolved-v1", cache_key, &payload.to_string());
+    }
+
+    /// Fetch official validated front cover art from Cover Art Archive for the chosen release,
+    /// falling back to its release-group and alternate official releases. Never uses generic image search.
     pub async fn fetch_cover_art(
         &self,
         release_mbid: &str,
         release_group_mbid: &str,
     ) -> Option<(Vec<u8>, String)> {
-        let urls = [
-            format!("https://coverartarchive.org/release/{release_mbid}/front-500"),
-            format!("https://coverartarchive.org/release/{release_mbid}/front"),
-            format!("https://coverartarchive.org/release-group/{release_group_mbid}/front-500"),
-            format!("https://coverartarchive.org/release-group/{release_group_mbid}/front"),
-        ];
-
-        for url in urls {
-            if let Ok(resp) = self.http.get(&url).send().await
-                && resp.status().is_success()
-                && let Ok(bytes) = resp.bytes().await
-                && !bytes.is_empty()
-            {
-                return Some((bytes.to_vec(), url));
-            }
-        }
-        None
+        let resolved = self
+            .resolve_validated_cover(release_mbid, release_group_mbid, &[], None, None)
+            .await?;
+        let bytes = match resolved.bytes {
+            Some(b) => b,
+            None => self.fetch_validated_cover_art_url(&resolved.url).await?,
+        };
+        Some((bytes, resolved.url))
     }
 }
 
@@ -749,6 +964,385 @@ pub fn parse_filename_query(stem: &str) -> (Option<String>, String) {
 /// Official Cover Art Archive URL for a release.
 pub fn cover_art_archive_url(release_mbid: &str) -> String {
     format!("https://coverartarchive.org/release/{release_mbid}/front-500")
+}
+
+/// Official Cover Art Archive URL for a release-group.
+pub fn cover_art_archive_release_group_url(release_group_mbid: &str) -> String {
+    format!("https://coverartarchive.org/release-group/{release_group_mbid}/front-500")
+}
+
+/// Result of validating a candidate cover art image against photo/low-res heuristics.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CoverQuality {
+    Accepted { width: u32, height: u32 },
+    Rejected { reason: String },
+}
+
+/// Validated cover art resolution result with explicit human-readable source label.
+#[derive(Debug, Clone)]
+pub struct ResolvedCover {
+    pub url: String,
+    pub source: String,
+    pub bytes: Option<Vec<u8>>,
+}
+
+/// Derive a clear, human-readable cover origin label from an official cover URL.
+pub fn cover_source_from_url(url: &str) -> String {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("coverartarchive.org/release-group/") {
+        "Cover Art Archive (release-group)".to_string()
+    } else if lower.contains("coverartarchive.org/release/") {
+        "Cover Art Archive (release)".to_string()
+    } else if lower.contains("mzstatic.com") {
+        "iTunes".to_string()
+    } else if lower.contains("dzcdn.net") {
+        "Deezer".to_string()
+    } else {
+        "Official CDN".to_string()
+    }
+}
+
+/// Parse a Cover Art Archive metadata JSON (`/release/<mbid>` or `/release-group/<mbid>`)
+/// and pick the cleanest official `Front` artwork URL, rejecting mixed physical-media
+/// photos (e.g. `["Front", "Medium"]` cassette/disc photos), unapproved uploads, and
+/// suspicious photo comments.
+pub fn select_clean_caa_front_url(caa_json: &str) -> Option<String> {
+    let val: serde_json::Value = serde_json::from_str(caa_json).ok()?;
+    let images = val.get("images")?.as_array()?;
+
+    let disallowed_types = [
+        "medium",
+        "tray",
+        "spine",
+        "back",
+        "obi",
+        "booklet",
+        "liner",
+        "matrix/runout",
+        "track",
+        "raw/unedited",
+        "watermark",
+        "other",
+    ];
+    let suspicious_comment_terms = [
+        "photo",
+        "photograph",
+        "camera",
+        "phone",
+        "blurry",
+        "cassette",
+        "tape",
+        "jewel case",
+        "in case",
+        "on table",
+        "raw",
+        "unedited",
+        "low res",
+        "low-res",
+        "low quality",
+        "snapshot",
+        "snap",
+    ];
+
+    let mut best: Option<(i32, String)> = None;
+
+    for img in images {
+        let is_front = img.get("front").and_then(|v| v.as_bool()).unwrap_or(false);
+        let approved = img
+            .get("approved")
+            .and_then(|v| v.as_bool())
+            .unwrap_or(true);
+        if !is_front || !approved {
+            continue;
+        }
+
+        let types: Vec<String> = img
+            .get("types")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|t| t.as_str().map(|s| s.to_ascii_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
+        if types.iter().any(|t| disallowed_types.contains(&t.as_str())) {
+            continue;
+        }
+
+        let comment = img
+            .get("comment")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if suspicious_comment_terms
+            .iter()
+            .any(|term| comment.contains(term))
+        {
+            continue;
+        }
+
+        let thumbs = img.get("thumbnails");
+        let raw_url = thumbs
+            .and_then(|t| {
+                t.get("500")
+                    .or_else(|| t.get("large"))
+                    .or_else(|| t.get("1200"))
+            })
+            .and_then(|v| v.as_str())
+            .or_else(|| img.get("image").and_then(|v| v.as_str()));
+
+        let Some(raw_url) = raw_url else {
+            continue;
+        };
+        let normalized = normalize_caa_https(raw_url);
+        if !is_allowed_cover_url(&normalized) {
+            continue;
+        }
+
+        let mut score = 100;
+        if types.len() == 1 && types[0] == "front" {
+            score += 40;
+        }
+        if comment.is_empty() {
+            score += 10;
+        }
+        if thumbs.and_then(|t| t.get("500")).is_some() {
+            score += 10;
+        }
+
+        match &best {
+            Some((best_score, _)) if *best_score >= score => {}
+            _ => best = Some((score, normalized)),
+        }
+    }
+
+    best.map(|(_, url)| url)
+}
+
+fn normalize_caa_https(url: &str) -> String {
+    if let Some(rest) = url.strip_prefix("http://coverartarchive.org/") {
+        format!("https://coverartarchive.org/{rest}")
+    } else if let Some(rest) = url.strip_prefix("http://") {
+        format!("https://{rest}")
+    } else {
+        url.to_string()
+    }
+}
+
+/// Extract official release MBIDs from MusicBrainz `/ws/2/release-group/<id>?inc=releases&fmt=json`.
+pub fn parse_mb_release_group_official_ids(
+    json: &str,
+    exclude_mbid: &str,
+    limit: usize,
+) -> Vec<String> {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(json) else {
+        return Vec::new();
+    };
+    let Some(arr) = val.get("releases").and_then(|r| r.as_array()) else {
+        return Vec::new();
+    };
+    let mut ranked: Vec<(u8, String, String)> = arr
+        .iter()
+        .filter_map(|rel| {
+            let id = rel.get("id")?.as_str()?;
+            if id == exclude_mbid {
+                return None;
+            }
+            let status = rel.get("status").and_then(|s| s.as_str()).unwrap_or("");
+            if !status.eq_ignore_ascii_case("official") {
+                return None;
+            }
+            let country_rank = match rel.get("country").and_then(|s| s.as_str()) {
+                Some("US") => 0,
+                Some("XW") => 1,
+                Some("GB") => 2,
+                Some("DE") => 3,
+                Some(_) => 4,
+                None => 5,
+            };
+            let date = rel
+                .get("date")
+                .and_then(|s| s.as_str())
+                .unwrap_or("9999-99-99")
+                .to_string();
+            Some((country_rank, date, id.to_string()))
+        })
+        .collect();
+    ranked.sort_by(|a, b| {
+        a.1.cmp(&b.1)
+            .then_with(|| a.0.cmp(&b.0))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    ranked
+        .into_iter()
+        .take(limit)
+        .map(|(_, _, id)| id)
+        .collect()
+}
+
+/// Inspect decoded image bytes and reject low-resolution, non-square (~1:1), phone/camera EXIF,
+/// or letterboxed/pillarboxed photo-like covers.
+pub fn assess_cover_image(bytes: &[u8]) -> CoverQuality {
+    if bytes.is_empty() {
+        return CoverQuality::Rejected {
+            reason: "empty image data".to_string(),
+        };
+    }
+
+    if has_camera_exif(bytes) {
+        return CoverQuality::Rejected {
+            reason: "camera/phone EXIF metadata detected".to_string(),
+        };
+    }
+
+    let Ok(img) = image::load_from_memory(bytes) else {
+        return CoverQuality::Rejected {
+            reason: "corrupted or unsupported image".to_string(),
+        };
+    };
+
+    let (w, h) = (img.width(), img.height());
+    if w < 250 || h < 250 {
+        return CoverQuality::Rejected {
+            reason: format!("resolution too low ({w}x{h})"),
+        };
+    }
+
+    let ratio = w.max(h) as f64 / w.min(h) as f64;
+    if ratio > 1.12 {
+        return CoverQuality::Rejected {
+            reason: format!("non-square aspect ratio ({w}x{h}, {ratio:.2}:1)"),
+        };
+    }
+
+    if has_suspicious_photo_borders(&img) {
+        return CoverQuality::Rejected {
+            reason: "suspicious letterbox/pillarbox photo margins detected".to_string(),
+        };
+    }
+
+    CoverQuality::Accepted {
+        width: w,
+        height: h,
+    }
+}
+
+/// Detect JPEG APP1 EXIF camera/smartphone markers that official digital artwork never embeds.
+fn has_camera_exif(bytes: &[u8]) -> bool {
+    if bytes.len() < 16 || !bytes.starts_with(&[0xFF, 0xD8]) {
+        return false;
+    }
+    let mut i = 2usize;
+    let limit = bytes.len().min(65_536);
+    while i + 4 <= limit {
+        if bytes[i] != 0xFF {
+            break;
+        }
+        let marker = bytes[i + 1];
+        if marker == 0xDA || marker == 0xD9 {
+            break;
+        }
+        let seg_len = u16::from_be_bytes([bytes[i + 2], bytes[i + 3]]) as usize;
+        if seg_len < 2 || i + 2 + seg_len > bytes.len() {
+            break;
+        }
+        if marker == 0xE1 {
+            let payload = &bytes[i + 4..i + 2 + seg_len];
+            if payload.starts_with(b"Exif\0\0") {
+                let lower = String::from_utf8_lossy(payload).to_ascii_lowercase();
+                let camera_markers = [
+                    "iphone",
+                    "samsung",
+                    "sm-g",
+                    "sm-s",
+                    "sm-a",
+                    "pixel ",
+                    "xiaomi",
+                    "redmi",
+                    "motorola",
+                    "moto g",
+                    "huawei",
+                    "oneplus",
+                    "oppo",
+                    "vivo",
+                    "canon",
+                    "nikon",
+                    "fujifilm",
+                    "olympus",
+                    "panasonic",
+                    "dsc-",
+                    "powershot",
+                    "cybershot",
+                ];
+                if camera_markers.iter().any(|m| lower.contains(m)) {
+                    return true;
+                }
+            }
+        }
+        i += 2 + seg_len;
+    }
+    false
+}
+
+/// Detect asymmetric letterbox/pillarbox photo margins (two opposite thick uniform strips >=12%
+/// each surrounding a textured interior while the perpendicular borders contain real artwork).
+/// Avoids false positives on symmetric bordered album art or minimalist monochrome covers.
+fn has_suspicious_photo_borders(img: &image::DynamicImage) -> bool {
+    let small = img
+        .resize_exact(64, 64, image::imageops::FilterType::Nearest)
+        .to_rgb8();
+
+    let region_stats = |x0: u32, y0: u32, x1: u32, y1: u32| -> (f64, f64) {
+        let mut sum = 0.0;
+        let mut sum_sq = 0.0;
+        let mut count = 0.0;
+        for y in y0..y1 {
+            for x in x0..x1 {
+                let p = small.get_pixel(x, y).0;
+                let lum = 0.299 * p[0] as f64 + 0.587 * p[1] as f64 + 0.114 * p[2] as f64;
+                sum += lum;
+                sum_sq += lum * lum;
+                count += 1.0;
+            }
+        }
+        if count == 0.0 {
+            return (0.0, 0.0);
+        }
+        let mean = sum / count;
+        let var = (sum_sq / count - mean * mean).max(0.0);
+        (mean, var.sqrt())
+    };
+
+    let (top_mean, top_std) = region_stats(0, 0, 64, 8);
+    let (bot_mean, bot_std) = region_stats(0, 56, 64, 64);
+    let (left_mean, left_std) = region_stats(0, 12, 8, 52);
+    let (right_mean, right_std) = region_stats(56, 12, 64, 52);
+    let (center_mean, center_std) = region_stats(12, 12, 52, 52);
+    let (top_mid_mean, top_mid_std) = region_stats(12, 0, 52, 8);
+    let (bot_mid_mean, bot_mid_std) = region_stats(12, 56, 52, 64);
+    let _ = (top_mid_mean, bot_mid_mean);
+
+    // Must have real visual detail in the center; skip minimalist/solid-color covers.
+    if center_std < 30.0 {
+        return false;
+    }
+
+    let letterboxed = top_std < 8.0
+        && bot_std < 8.0
+        && (top_mean - bot_mean).abs() < 15.0
+        && (top_mean - center_mean).abs() > 28.0
+        && left_std > 22.0
+        && right_std > 22.0;
+
+    let pillarboxed = left_std < 8.0
+        && right_std < 8.0
+        && (left_mean - right_mean).abs() < 15.0
+        && (left_mean - center_mean).abs() > 28.0
+        && top_mid_std > 22.0
+        && bot_mid_std > 22.0;
+
+    letterboxed || pillarboxed
 }
 
 /// Returns true if a cached/raw API body is invalid JSON or represents an API error
@@ -1270,6 +1864,22 @@ pub fn score_search_track_result(
         || has_compilation_title_pattern(album)
         || album_lower.contains("compilation")
         || album_lower.contains("soundtrack")
+    {
+        score -= 150;
+    }
+    if album_lower.ends_with("- single")
+        || album_lower.ends_with("(single)")
+        || album_lower.ends_with("- ep")
+        || album_lower.contains("all versions")
+    {
+        score -= 100;
+    }
+    // Catch artist-named compilations like "Ultimate Survivor" without penalizing
+    // real studio titles like "The Ultimate Sin".
+    let norm_aa = normalize_title(album_artist);
+    if !norm_aa.is_empty()
+        && (album_lower == format!("ultimate {norm_aa}")
+            || album_lower == format!("greatest {norm_aa}"))
     {
         score -= 150;
     }

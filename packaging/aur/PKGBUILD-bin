@@ -1,8 +1,8 @@
 # Maintainer: Arthur Willers <https://github.com/ArthurWillers>
 pkgname=chevelle-bin
-pkgver=0.2.0
+pkgver=1.0.0
 pkgrel=1
-pkgdesc="Linux TUI for mastering and burning Audio CDs with ffmpeg and wodim (prebuilt binary)"
+pkgdesc="Rust TUI & JSON CLI for tagging, mastering Audio CDs, and organizing car-stereo USB drives (prebuilt binary)"
 arch=('x86_64')
 url="https://github.com/ArthurWillers/chevelle"
 license=('GPL-3.0-only')
@@ -10,10 +10,12 @@ depends=('ffmpeg' 'cdrkit')
 optdepends=(
   'chromaprint: audio fingerprinting via fpcalc for AcoustID/MusicBrainz tagging'
   'yt-dlp: download audio tracks and playlists'
+  'exfatprogs: format removable USB flash drives as exFAT'
 )
 provides=('chevelle')
 conflicts=('chevelle')
 source=("${pkgname}-${pkgver}.tar.gz::${url}/releases/download/v${pkgver}/chevelle-linux-x86_64.tar.gz")
+# Run `updpkgsums` after publishing the v1.0.0 GitHub release tarball.
 sha256sums=('SKIP')
 
 package() {

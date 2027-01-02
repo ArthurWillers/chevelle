@@ -152,6 +152,42 @@ pub fn describe_cover_bytes(bytes: &[u8]) -> String {
     }
 }
 
+/// Embed a front cover image into an audio file without altering existing text tags.
+pub fn embed_cover_into_file(path: &Path, cover_bytes: &[u8]) -> Result<(), ChevelleError> {
+    let mut tagged = lofty::read_from_path(path).map_err(|e| {
+        ChevelleError::InvalidArgument(format!("Failed to open {}: {e}", path.display()))
+    })?;
+
+    let tag_type = tagged.primary_tag_type();
+    if tagged.tag(tag_type).is_none() {
+        tagged.insert_tag(Tag::new(tag_type));
+    }
+
+    let tag = tagged.tag_mut(tag_type).ok_or_else(|| {
+        ChevelleError::InvalidArgument("Audio format does not support tags".into())
+    })?;
+
+    let mime = detect_mime_type(cover_bytes);
+    let picture = Picture::new_unchecked(
+        PictureType::CoverFront,
+        Some(mime),
+        None,
+        cover_bytes.to_vec(),
+    );
+    tag.remove_picture_type(PictureType::CoverFront);
+    tag.push_picture(picture);
+
+    tag.save_to_path(path, WriteOptions::default())
+        .map_err(|e| {
+            ChevelleError::InvalidArgument(format!(
+                "Failed to embed cover into {}: {e}",
+                path.display()
+            ))
+        })?;
+
+    Ok(())
+}
+
 /// Write a `TagSnapshot` (and optional front cover image) to an audio file using `lofty`.
 /// Never renames or moves the file.
 pub fn write_tag_snapshot(
